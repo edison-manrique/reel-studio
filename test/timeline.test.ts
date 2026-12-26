@@ -11,6 +11,7 @@ import {
   getTotalDuration,
   getVideoClipDuration,
   packOverlaysIntoLanes,
+  pxDeltaToTime,
   recalculateClipStarts,
   reorderVideoClip,
   resolveVideoFrameState,
@@ -257,3 +258,11 @@ test('getTextAnimationState honors custom fadeIn, fadeOut, and animDuration', ()
   assert.equal(getTextAnimationState(overlay, 4).opacity, 1);
   assert.ok(Math.abs(getTextAnimationState(overlay, 6).opacity - 0.5) < 0.001);
 });
+
+test('pxDeltaToTime preserves sign for dragging left and right', () => {
+  assert.equal(pxDeltaToTime(128, 64), 2);
+  assert.equal(pxDeltaToTime(-128, 64), -2);
+  assert.equal(pxDeltaToTime(0, 64), 0);
+  assert.equal(pxDeltaToTime(-16, 2), -2); // zoom clamped to 8
+});
+

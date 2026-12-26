@@ -569,6 +569,14 @@ export function pxToTime(px: number, zoomPxPerSec: number): number {
   return Math.max(0, px / safeZoom);
 }
 
+/**
+ * Signed pixel-to-seconds delta used for dragging and trimming in both directions.
+ */
+export function pxDeltaToTime(dxPx: number, zoomPxPerSec: number): number {
+  const safeZoom = Math.max(8, zoomPxPerSec);
+  return dxPx / safeZoom;
+}
+
 export function collectSnapPoints(
   project: EditorProject,
   playheadTime: number,

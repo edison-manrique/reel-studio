@@ -4,6 +4,7 @@ import {
   getAudioClipDuration,
   getVideoClipDuration,
   packOverlaysIntoLanes,
+  pxDeltaToTime,
   pxToTime,
   sliceWaveformPeaks,
   timeToPx,
@@ -45,6 +46,7 @@ export interface TimelineProps {
   onReorderVideo: (fromIndex: number, toIndex: number) => void;
   onAddTextLayer: () => void;
   onClearAllAudio: () => void;
+  onOpenModal?: (sel: Exclude<SelectionTarget, null>) => void;
   onCommitHistory: () => void;
 }
 
@@ -91,7 +93,7 @@ export function Timeline(props: TimelineProps) {
 
   const startDrag = (
     e: PointerEvent,
-    onMove: (deltaPx: number) => void,
+    onMove: (deltaPx: number, totalDeltaPx: number) => void,
     onEnd?: () => void
   ) => {
     e.stopPropagation();
@@ -101,7 +103,7 @@ export function Timeline(props: TimelineProps) {
     const handleMove = (ev: PointerEvent) => {
       const dx = ev.clientX - lastX;
       lastX = ev.clientX;
-      if (dx !== 0) onMove(dx);
+      if (dx !== 0) onMove(dx, ev.clientX - startX);
     };
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
@@ -294,6 +296,10 @@ export function Timeline(props: TimelineProps) {
                         e.stopPropagation();
                         props.onSelect({ kind: 'text', id: txt().id });
                       }}
+                      onDblClick={(e) => {
+                        e.stopPropagation();
+                        props.onOpenModal?.({ kind: 'text', id: txt().id });
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
@@ -302,14 +308,18 @@ export function Timeline(props: TimelineProps) {
                       }}
                       onPointerDown={(e) => {
                         props.onSelect({ kind: 'text', id: txt().id });
-                        let currentStart = txt().start;
+                        const originStart = txt().start;
+                        let moved = false;
                         startDrag(
                           e,
-                          (dx) => {
-                            currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
-                            props.onMoveText(txt().id, currentStart);
+                          (_dx, totalDx) => {
+                            moved = true;
+                            const nextStart = Math.max(0, originStart + pxDeltaToTime(totalDx, zoom()));
+                            props.onMoveText(txt().id, nextStart);
                           },
-                          () => props.onCommitHistory()
+                          () => {
+                            if (moved) props.onCommitHistory();
+                          }
                         );
                       }}
                     >
@@ -319,11 +329,7 @@ export function Timeline(props: TimelineProps) {
                           startDrag(
                             e,
                             (dx) =>
-                              props.onTrimText(
-                                txt().id,
-                                'left',
-                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                              ),
+                              props.onTrimText(txt().id, 'left', pxDeltaToTime(dx, zoom())),
                             () => props.onCommitHistory()
                           )
                         }
@@ -338,11 +344,7 @@ export function Timeline(props: TimelineProps) {
                           startDrag(
                             e,
                             (dx) =>
-                              props.onTrimText(
-                                txt().id,
-                                'right',
-                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                              ),
+                              props.onTrimText(txt().id, 'right', pxDeltaToTime(dx, zoom())),
                             () => props.onCommitHistory()
                           )
                         }
@@ -389,6 +391,10 @@ export function Timeline(props: TimelineProps) {
                           e.stopPropagation();
                           props.onSelect({ kind: 'image', id: img().id });
                         }}
+                        onDblClick={(e) => {
+                          e.stopPropagation();
+                          props.onOpenModal?.({ kind: 'image', id: img().id });
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
@@ -397,14 +403,18 @@ export function Timeline(props: TimelineProps) {
                         }}
                         onPointerDown={(e) => {
                           props.onSelect({ kind: 'image', id: img().id });
-                          let currentStart = img().start;
+                          const originStart = img().start;
+                          let moved = false;
                           startDrag(
                             e,
-                            (dx) => {
-                              currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
-                              props.onMoveImage(img().id, currentStart);
+                            (_dx, totalDx) => {
+                              moved = true;
+                              const nextStart = Math.max(0, originStart + pxDeltaToTime(totalDx, zoom()));
+                              props.onMoveImage(img().id, nextStart);
                             },
-                            () => props.onCommitHistory()
+                            () => {
+                              if (moved) props.onCommitHistory();
+                            }
                           );
                         }}
                       >
@@ -414,11 +424,7 @@ export function Timeline(props: TimelineProps) {
                             startDrag(
                               e,
                               (dx) =>
-                                props.onTrimImage(
-                                  img().id,
-                                  'left',
-                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                                ),
+                                props.onTrimImage(img().id, 'left', pxDeltaToTime(dx, zoom())),
                               () => props.onCommitHistory()
                             )
                           }
@@ -433,11 +439,7 @@ export function Timeline(props: TimelineProps) {
                             startDrag(
                               e,
                               (dx) =>
-                                props.onTrimImage(
-                                  img().id,
-                                  'right',
-                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                                ),
+                                props.onTrimImage(img().id, 'right', pxDeltaToTime(dx, zoom())),
                               () => props.onCommitHistory()
                             )
                           }
@@ -488,6 +490,10 @@ export function Timeline(props: TimelineProps) {
                           e.stopPropagation();
                           props.onSelect({ kind: 'video', id: clip().id });
                         }}
+                        onDblClick={(e) => {
+                          e.stopPropagation();
+                          props.onOpenModal?.({ kind: 'video', id: clip().id });
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
@@ -521,11 +527,7 @@ export function Timeline(props: TimelineProps) {
                             startDrag(
                               e,
                               (dx) =>
-                                props.onTrimVideo(
-                                  clip().id,
-                                  'left',
-                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                                ),
+                                props.onTrimVideo(clip().id, 'left', pxDeltaToTime(dx, zoom())),
                               () => props.onCommitHistory()
                             )
                           }
@@ -548,11 +550,7 @@ export function Timeline(props: TimelineProps) {
                             startDrag(
                               e,
                               (dx) =>
-                                props.onTrimVideo(
-                                  clip().id,
-                                  'right',
-                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                                ),
+                                props.onTrimVideo(clip().id, 'right', pxDeltaToTime(dx, zoom())),
                               () => props.onCommitHistory()
                             )
                           }
@@ -577,6 +575,7 @@ export function Timeline(props: TimelineProps) {
                           onClick={(e) => {
                             e.stopPropagation();
                             props.onSelect({ kind: 'transition', clipId: clip().id });
+                            props.onOpenModal?.({ kind: 'transition', clipId: clip().id });
                           }}
                         >
                           <TransitionIcon size={12} />
@@ -625,6 +624,10 @@ export function Timeline(props: TimelineProps) {
                         e.stopPropagation();
                         props.onSelect({ kind: 'audio', id: audio().id });
                       }}
+                      onDblClick={(e) => {
+                        e.stopPropagation();
+                        props.onOpenModal?.({ kind: 'audio', id: audio().id });
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
@@ -633,14 +636,18 @@ export function Timeline(props: TimelineProps) {
                       }}
                       onPointerDown={(e) => {
                         props.onSelect({ kind: 'audio', id: audio().id });
-                        let currentStart = audio().start;
+                        const originStart = audio().start;
+                        let moved = false;
                         startDrag(
                           e,
-                          (dx) => {
-                            currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
-                            props.onMoveAudio(audio().id, currentStart);
+                          (_dx, totalDx) => {
+                            moved = true;
+                            const nextStart = Math.max(0, originStart + pxDeltaToTime(totalDx, zoom()));
+                            props.onMoveAudio(audio().id, nextStart);
                           },
-                          () => props.onCommitHistory()
+                          () => {
+                            if (moved) props.onCommitHistory();
+                          }
                         );
                       }}
                     >
@@ -660,11 +667,7 @@ export function Timeline(props: TimelineProps) {
                           startDrag(
                             e,
                             (dx) =>
-                              props.onTrimAudio(
-                                audio().id,
-                                'left',
-                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                              ),
+                              props.onTrimAudio(audio().id, 'left', pxDeltaToTime(dx, zoom())),
                             () => props.onCommitHistory()
                           )
                         }
@@ -682,11 +685,7 @@ export function Timeline(props: TimelineProps) {
                           startDrag(
                             e,
                             (dx) =>
-                              props.onTrimAudio(
-                                audio().id,
-                                'right',
-                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
-                              ),
+                              props.onTrimAudio(audio().id, 'right', pxDeltaToTime(dx, zoom())),
                             () => props.onCommitHistory()
                           )
                         }

@@ -1,12 +1,17 @@
 import { createMemo, createSignal, onSettled, Show } from 'solid-js';
-import { ExportModal } from './components/ExportModal.tsx';
 import { Inspector } from './components/Inspector.tsx';
-import { NewProjectModal, type NewProjectOptions } from './components/NewProjectModal.tsx';
+import type { NewProjectOptions } from './components/NewProjectModal.tsx';
 import { PreviewCanvas } from './components/PreviewCanvas.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { Timeline } from './components/Timeline.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { StudioAudioEngine } from './mods/audio-engine.ts';
+import {
+  isEditModalKind,
+  NO_MODAL,
+  resolveModalFromSelection,
+  type ActiveModalState,
+} from './mods/modal-controller.ts';
 import {
   type GoogleFontEntry,
   loadGoogleFont,
@@ -76,10 +81,18 @@ export default function App() {
   const [isPlaying, setIsPlaying] = createSignal(false);
   const [renderVersion, setRenderVersion] = createSignal(0);
   const [customFonts, setCustomFonts] = createSignal<GoogleFontEntry[]>(loadSavedCustomFonts());
-  const [exportOpen, setExportOpen] = createSignal(false);
-  const [newProjectOpen, setNewProjectOpen] = createSignal(false);
+  const [activeModal, setActiveModal] = createSignal<ActiveModalState>(NO_MODAL);
   const [toastMsg, setToastMsg] = createSignal<string | null>(null);
   const [historyTick, setHistoryTick] = createSignal(0);
+
+  const openModal = (next: ActiveModalState) => {
+    if (next.kind !== 'none') {
+      stopPlayback();
+    }
+    setActiveModal(next);
+  };
+
+  const closeModal = () => setActiveModal(NO_MODAL);
 
   let fileInputRef: HTMLInputElement | undefined;
   let uploadPurpose: 'media' | 'overlay-image' | 'watermark-image' = 'media';
@@ -251,7 +264,7 @@ export default function App() {
       setPlayhead(0);
     }
     setActiveTab('media');
-    setNewProjectOpen(false);
+    closeModal();
     setRenderVersion((v) => v + 1);
     showToast(`Proyecto creado: ${options.title}`);
   };
@@ -691,7 +704,9 @@ export default function App() {
         target?.tagName === 'TEXTAREA' ||
         target?.tagName === 'SELECT' ||
         target?.isContentEditable;
-      if (isEditable || exportOpen() || newProjectOpen()) return;
+      if (isEditable || activeModal().kind === 'export' || activeModal().kind === 'new-project') {
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -752,14 +767,8 @@ export default function App() {
         }
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onNewProject={() => {
-          stopPlayback();
-          setNewProjectOpen(true);
-        }}
-        onOpenExport={() => {
-          stopPlayback();
-          setExportOpen(true);
-        }}
+        onNewProject={() => openModal({ kind: 'new-project' })}
+        onOpenExport={() => openModal({ kind: 'export' })}
       />
 
       <div class={styles.workspace}>
@@ -828,6 +837,7 @@ export default function App() {
           duration={totalDuration()}
           isPlaying={isPlaying()}
           selectedTextId={selectedTextId()}
+          activeModal={activeModal()}
           renderVersion={renderVersion()}
           onTogglePlay={togglePlay}
           onPause={stopPlayback}
@@ -885,10 +895,87 @@ export default function App() {
               });
             }
           }}
+          onOpenModal={openModal}
+          onCloseModal={closeModal}
+          onUpdateVideoClip={(id, patch, recordHistory = true) => {
+            const fn = recordHistory ? commitChange : liveChange;
+            fn((draft) => {
+              const idx = draft.videoClips.findIndex((c) => c.id === id);
+              if (idx !== -1) {
+                draft.videoClips[idx] = { ...draft.videoClips[idx], ...patch };
+                draft.videoClips = recalculateClipStarts(draft.videoClips);
+              }
+              return draft;
+            });
+            if (recordHistory) commitDragEnd();
+          }}
+          onUpdateVideoColor={(id, patch) => {
+            liveChange((draft) => {
+              const clip = draft.videoClips.find((c) => c.id === id);
+              if (clip) clip.colorGrade = { ...clip.colorGrade, ...patch };
+              return draft;
+            });
+          }}
+          onSplitClip={(id) => splitAtPlayhead(id)}
+          onDuplicateClip={(id) =>
+            commitChange((draft) => ({
+              ...draft,
+              videoClips: duplicateVideoClip(draft.videoClips, id),
+            }))
+          }
+          onDeleteClip={(id) => {
+            commitChange((draft) => ({
+              ...draft,
+              videoClips: removeVideoClip(draft.videoClips, id),
+            }));
+            setSelection(null);
+            showToast('Clip eliminado');
+          }}
+          onMoveClipOrder={(id, dir) => {
+            const idx = project().videoClips.findIndex((c) => c.id === id);
+            if (idx === -1) return;
+            commitChange((draft) => ({
+              ...draft,
+              videoClips: reorderVideoClip(draft.videoClips, idx, idx + dir),
+            }));
+          }}
+          onUpdateAudioClip={(id, patch, recordHistory = false) => {
+            const fn = recordHistory ? commitChange : liveChange;
+            fn((draft) => {
+              const clip = draft.audioClips.find((a) => a.id === id);
+              if (clip) Object.assign(clip, patch);
+              return draft;
+            });
+            if (recordHistory) commitDragEnd();
+            resyncAudioIfPlaying();
+          }}
+          onSplitAudioClip={(id) => {
+            const p = project();
+            const nextAudio = splitAudioClipAt(p.audioClips, id, playhead());
+            if (nextAudio !== p.audioClips) {
+              commitChange((draft) => ({ ...draft, audioClips: nextAudio }));
+              resyncAudioIfPlaying();
+              showToast('Pista de audio dividida');
+            } else {
+              showToast('Mueve el cabezal dentro del audio (al menos 0.4s del borde).');
+            }
+          }}
+          onDeleteAudioClip={(id) => {
+            commitChange((draft) => ({
+              ...draft,
+              audioClips: draft.audioClips.filter((a) => a.id !== id),
+            }));
+            setSelection(null);
+            resyncAudioIfPlaying();
+            showToast('Audio eliminado');
+          }}
           onUpdateText={handleUpdateText}
+          onDuplicateText={handleDuplicateText}
           onDeleteText={handleDeleteText}
           onUpdateImage={handleUpdateImage}
+          onDuplicateImage={handleDuplicateImage}
           onDeleteImage={handleDeleteImage}
+          onCreateProject={handleCreateNewProject}
           onFontLoaded={() => setRenderVersion((v) => v + 1)}
           onRegisterFullscreenToggle={(fn) => {
             toggleFullscreenFn = fn;
@@ -995,6 +1082,9 @@ export default function App() {
           else if (sel?.kind === 'text') setActiveTab('text');
           else if (sel?.kind === 'image') setActiveTab('overlays');
           else if (sel?.kind === 'audio') setActiveTab('audio');
+          if (isEditModalKind(activeModal().kind)) {
+            setActiveModal(resolveModalFromSelection(sel));
+          }
         }}
         onSplitAtPlayhead={() => splitAtPlayhead()}
         onDeleteSelected={deleteSelected}
@@ -1070,24 +1160,9 @@ export default function App() {
         }
         onAddTextLayer={() => addTextWithFont('Montserrat')}
         onClearAllAudio={handleClearAllAudio}
+        onOpenModal={(sel) => openModal(resolveModalFromSelection(sel))}
         onCommitHistory={commitDragEnd}
       />
-
-      <Show when={newProjectOpen()}>
-        <NewProjectModal
-          onClose={() => setNewProjectOpen(false)}
-          onCreate={handleCreateNewProject}
-        />
-      </Show>
-
-      <Show when={exportOpen()}>
-        <ExportModal
-          project={project()}
-          mediaMap={mediaMap}
-          duration={totalDuration()}
-          onClose={() => setExportOpen(false)}
-        />
-      </Show>
 
       <Show when={toastMsg()}>
         {(msg) => (

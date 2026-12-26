@@ -5,17 +5,20 @@ import {
   type TextBoxBounds,
 } from '../mods/compositor.ts';
 import type { GoogleFontEntry } from '../mods/fonts.ts';
+import type { ActiveModalState } from '../mods/modal-controller.ts';
 import { clamp, formatTimecode } from '../mods/timeline.ts';
 import {
   ASPECT_RATIO_OPTIONS,
   type AspectRatioId,
+  type AudioClip,
+  type ColorGrade,
   type EditorProject,
   type ImageOverlay,
   type MediaRuntimeEntry,
   type TextOverlay,
+  type VideoClip,
 } from '../mods/types.ts';
 import styles from '../styles/preview.module.css';
-import { FullscreenOverlayModal } from './FullscreenOverlayModal.tsx';
 import {
   MaximizeIcon,
   MinimizeIcon,
@@ -24,6 +27,8 @@ import {
   SkipBackIcon,
   SkipForwardIcon,
 } from './Icons.tsx';
+import type { NewProjectOptions } from './NewProjectModal.tsx';
+import { StudioModal } from './StudioModal.tsx';
 
 export interface PreviewCanvasProps {
   project: EditorProject;
@@ -33,6 +38,7 @@ export interface PreviewCanvasProps {
   duration: number;
   isPlaying: boolean;
   selectedTextId: string | null;
+  activeModal: ActiveModalState;
   renderVersion: number;
   onTogglePlay: () => void;
   onPause: () => void;
@@ -42,10 +48,24 @@ export interface PreviewCanvasProps {
   onSelectImage: (id: string) => void;
   onMoveText: (id: string, x: number, y: number, commitHistory: boolean) => void;
   onMoveImage: (id: string, x: number, y: number, commitHistory: boolean) => void;
+  onOpenModal: (modal: ActiveModalState) => void;
+  onCloseModal: () => void;
+  onUpdateVideoClip: (id: string, patch: Partial<VideoClip>, recordHistory?: boolean) => void;
+  onUpdateVideoColor: (id: string, patch: Partial<ColorGrade>) => void;
+  onSplitClip: (id: string) => void;
+  onDuplicateClip: (id: string) => void;
+  onDeleteClip: (id: string) => void;
+  onMoveClipOrder: (id: string, dir: -1 | 1) => void;
+  onUpdateAudioClip: (id: string, patch: Partial<AudioClip>, recordHistory?: boolean) => void;
+  onSplitAudioClip: (id: string) => void;
+  onDeleteAudioClip: (id: string) => void;
   onUpdateText: (id: string, patch: Partial<TextOverlay>, recordHistory?: boolean) => void;
+  onDuplicateText: (id: string) => void;
   onDeleteText: (id: string) => void;
   onUpdateImage: (id: string, patch: Partial<ImageOverlay>, recordHistory?: boolean) => void;
+  onDuplicateImage: (id: string) => void;
   onDeleteImage: (id: string) => void;
+  onCreateProject: (options: NewProjectOptions) => void;
   onFontLoaded: () => void;
   onRegisterFullscreenToggle?: (fn: () => void) => void;
 }
@@ -65,23 +85,8 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 
   const [isDragging, setIsDragging] = createSignal(false);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
-  const [fsEditTarget, setFsEditTarget] = createSignal<{ kind: 'text' | 'image'; id: string } | null>(
-    null
-  );
 
   const dims = createMemo(() => computeExportDimensions(props.project.aspectRatio, '720p'));
-
-  const editingText = createMemo(() => {
-    const t = fsEditTarget();
-    if (!t || t.kind !== 'text') return null;
-    return props.project.textOverlays.find((o) => o.id === t.id) ?? null;
-  });
-
-  const editingImage = createMemo(() => {
-    const t = fsEditTarget();
-    if (!t || t.kind !== 'image') return null;
-    return (props.project.imageOverlays ?? []).find((o) => o.id === t.id) ?? null;
-  });
 
   const drawFrame = (state: {
     project: EditorProject;
@@ -129,7 +134,6 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     if (!stageRef) return;
     try {
       if (document.fullscreenElement) {
-        setFsEditTarget(null);
         await document.exitFullscreen();
       } else {
         await stageRef.requestFullscreen();
@@ -144,7 +148,6 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     const onFsChange = () => {
       const active = Boolean(document.fullscreenElement && document.fullscreenElement === stageRef);
       setIsFullscreen(active);
-      if (!active) setFsEditTarget(null);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => {
@@ -241,11 +244,13 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     const hit = hitTestOverlay(e.clientX, e.clientY);
     if (hit) {
       const kind = hit.kind ?? 'text';
-      if (kind === 'text') props.onSelectText(hit.id);
-      else props.onSelectImage(hit.id);
-      if (isFullscreen()) {
-        props.onPause();
-        setFsEditTarget({ kind, id: hit.id });
+      props.onPause();
+      if (kind === 'text') {
+        props.onSelectText(hit.id);
+        props.onOpenModal({ kind: 'text', id: hit.id });
+      } else {
+        props.onSelectImage(hit.id);
+        props.onOpenModal({ kind: 'image', id: hit.id });
       }
       return;
     }
@@ -278,20 +283,32 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
           />
         </div>
 
-        <Show when={isFullscreen() && (editingText() || editingImage())}>
-          <FullscreenOverlayModal
-            textOverlay={editingText()}
-            imageOverlay={editingImage()}
-            customFonts={props.customFonts}
-            duration={props.duration}
-            onUpdateText={props.onUpdateText}
-            onDeleteText={props.onDeleteText}
-            onUpdateImage={props.onUpdateImage}
-            onDeleteImage={props.onDeleteImage}
-            onFontLoaded={props.onFontLoaded}
-            onClose={() => setFsEditTarget(null)}
-          />
-        </Show>
+        <StudioModal
+          modal={props.activeModal}
+          project={props.project}
+          mediaMap={props.mediaMap}
+          customFonts={props.customFonts}
+          duration={props.duration}
+          isFullscreen={isFullscreen()}
+          onUpdateVideoClip={props.onUpdateVideoClip}
+          onUpdateVideoColor={props.onUpdateVideoColor}
+          onSplitClip={props.onSplitClip}
+          onDuplicateClip={props.onDuplicateClip}
+          onDeleteClip={props.onDeleteClip}
+          onMoveClipOrder={props.onMoveClipOrder}
+          onUpdateAudioClip={props.onUpdateAudioClip}
+          onSplitAudioClip={props.onSplitAudioClip}
+          onDeleteAudioClip={props.onDeleteAudioClip}
+          onUpdateText={props.onUpdateText}
+          onDuplicateText={props.onDuplicateText}
+          onDeleteText={props.onDeleteText}
+          onUpdateImage={props.onUpdateImage}
+          onDuplicateImage={props.onDuplicateImage}
+          onDeleteImage={props.onDeleteImage}
+          onCreateProject={props.onCreateProject}
+          onFontLoaded={props.onFontLoaded}
+          onClose={props.onCloseModal}
+        />
       </div>
 
       <div class={styles.transportWrap}>

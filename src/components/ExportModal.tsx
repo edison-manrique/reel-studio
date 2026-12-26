@@ -19,12 +19,12 @@ import type {
   MediaRuntimeEntry,
 } from '../mods/types.ts';
 import styles from '../styles/export.module.css';
-import { CloseIcon } from './Icons.tsx';
 
 export interface ExportModalProps {
   project: EditorProject;
   mediaMap: Map<string, MediaRuntimeEntry>;
   duration: number;
+  onBusyChange?: (busy: boolean) => void;
   onClose: () => void;
 }
 
@@ -35,7 +35,7 @@ const DEFAULT_BITRATE: Record<ExportResolutionId, number> = {
   '2160p': 48,
 };
 
-export function ExportModal(props: ExportModalProps) {
+export function ExportModalContent(props: ExportModalProps) {
   const [caps, setCaps] = createSignal<EncoderCapabilities | null>(null);
   const [engine, setEngine] = createSignal<ExportEngineId>('webcodecs');
   const [format, setFormat] = createSignal<ExportFormatId>('mp4');
@@ -68,15 +68,9 @@ export function ExportModal(props: ExportModalProps) {
       }
     });
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !exporting()) {
-        props.onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('keydown', onKey);
       abortCtrl?.abort();
+      props.onBusyChange?.(false);
     };
   });
 
@@ -102,6 +96,7 @@ export function ExportModal(props: ExportModalProps) {
     setDoneBlob(null);
     setLogs([]);
     setExporting(true);
+    props.onBusyChange?.(true);
     abortCtrl = new AbortController();
 
     const ext = effectiveFormat();
@@ -152,36 +147,13 @@ export function ExportModal(props: ExportModalProps) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+      props.onBusyChange?.(false);
     }
   };
 
   return (
-    <div
-      class={styles.backdrop}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="export-modal-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !exporting()) props.onClose();
-      }}
-    >
-      <div class={styles.modal}>
-        <div class={styles.header}>
-          <h2 id="export-modal-title" class={styles.title}>
-            Exportar video en alta resolución
-          </h2>
-          <button
-            type="button"
-            class={styles.closeBtn}
-            aria-label="Cerrar ventana de exportación"
-            disabled={exporting()}
-            onClick={() => props.onClose()}
-          >
-            <CloseIcon />
-          </button>
-        </div>
-
-        <div class={styles.body}>
+    <>
+      <div class={styles.body}>
           <div class={styles.hwBanner}>
             <div>
               <p class={styles.hwTitle}>
@@ -430,7 +402,6 @@ export function ExportModal(props: ExportModalProps) {
             {exporting() ? 'Exportando...' : 'Iniciar exportación'}
           </button>
         </div>
-      </div>
-    </div>
+    </>
   );
 }

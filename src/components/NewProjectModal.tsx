@@ -1,7 +1,6 @@
-import { createSignal, For, onSettled } from 'solid-js';
+import { createSignal, For } from 'solid-js';
 import { ASPECT_RATIO_OPTIONS, type AspectRatioId } from '../mods/types.ts';
 import styles from '../styles/export.module.css';
-import { CloseIcon } from './Icons.tsx';
 
 export interface NewProjectOptions {
   title: string;
@@ -15,19 +14,11 @@ export interface NewProjectModalProps {
   onCreate: (options: NewProjectOptions) => void;
 }
 
-export function NewProjectModal(props: NewProjectModalProps) {
+export function NewProjectModalContent(props: NewProjectModalProps) {
   const [title, setTitle] = createSignal('Nuevo proyecto');
   const [aspectRatio, setAspectRatio] = createSignal<AspectRatioId>('16:9');
   const [fps, setFps] = createSignal<24 | 30 | 60>(30);
   const [template, setTemplate] = createSignal<'blank' | 'demo'>('blank');
-
-  onSettled(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') props.onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
 
   const handleSubmit = (e: SubmitEvent) => {
     e.preventDefault();
@@ -40,31 +31,8 @@ export function NewProjectModal(props: NewProjectModalProps) {
   };
 
   return (
-    <div
-      class={styles.backdrop}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="new-project-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
-    >
-      <form class={styles.modal} onSubmit={handleSubmit}>
-        <div class={styles.header}>
-          <h2 id="new-project-title" class={styles.title}>
-            Crear nuevo proyecto
-          </h2>
-          <button
-            type="button"
-            class={styles.closeBtn}
-            aria-label="Cerrar ventana"
-            onClick={() => props.onClose()}
-          >
-            <CloseIcon />
-          </button>
-        </div>
-
-        <div class={styles.body}>
+    <form class={styles.formWrap} onSubmit={handleSubmit}>
+      <div class={styles.body}>
           <label class={styles.field}>
             <span class={styles.label}>Nombre del proyecto</span>
             <input
@@ -145,6 +113,5 @@ export function NewProjectModal(props: NewProjectModalProps) {
           </button>
         </div>
       </form>
-    </div>
   );
 }
