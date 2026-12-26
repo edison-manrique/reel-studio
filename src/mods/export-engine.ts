@@ -1,0 +1,686 @@
+import { FFmpeg } from '@ffmpeg/ffmpeg';
+import { toBlobURL } from '@ffmpeg/util';
+import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import {
+  computeExportDimensions,
+  renderCompositeFrame,
+  ScratchCanvasPool,
+  seekVideoElementsForTime,
+} from './compositor.ts';
+import { getAudioGainAtTime, getTotalDuration } from './timeline.ts';
+import type {
+  EditorProject,
+  EncoderCapabilities,
+  ExportProgress,
+  ExportSettings,
+  MediaRuntimeEntry,
+} from './types.ts';
+
+export function estimateFileSizeMB(
+  durationSeconds: number,
+  videoBitrateMbps: number,
+  audioBitrateKbps: number,
+  includeAudio: boolean,
+  format: ExportSettings['format']
+): number {
+  const safeDur = Math.max(0, durationSeconds);
+  const videoBytes = (videoBitrateMbps * 1_000_000 * safeDur) / 8;
+  const audioBytes = includeAudio ? (audioBitrateKbps * 1_000 * safeDur) / 8 : 0;
+  let factor = 1.03;
+  if (format === 'gif') factor = 0.72;
+  if (format === 'webm') factor = 0.88;
+  return Number((((videoBytes + audioBytes) * factor) / (1024 * 1024)).toFixed(1));
+}
+
+export function buildFfmpegExportArgs(
+  settings: ExportSettings,
+  fps: number,
+  hasAudio: boolean
+): string[] {
+  const commonInput = ['-framerate', String(fps), '-i', 'frame_%05d.jpg'];
+  const audioInput = hasAudio ? ['-i', 'mix.wav'] : [];
+
+  if (settings.format === 'gif') {
+    return [
+      ...commonInput,
+      '-vf',
+      `fps=${Math.min(15, fps)},scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse`,
+      '-loop',
+      '0',
+      'output.gif',
+    ];
+  }
+
+  if (settings.format === 'webm') {
+    return [
+      ...commonInput,
+      ...audioInput,
+      '-c:v',
+      'libvpx',
+      '-b:v',
+      `${settings.videoBitrateMbps}M`,
+      '-pix_fmt',
+      'yuv420p',
+      '-auto-alt-ref',
+      '0',
+      ...(hasAudio ? ['-c:a', 'libopus', '-b:a', `${settings.audioBitrateKbps}k`, '-shortest'] : ['-an']),
+      'output.webm',
+    ];
+  }
+
+  const outFile = settings.format === 'mov' ? 'output.mov' : 'output.mp4';
+  return [
+    ...commonInput,
+    ...audioInput,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-b:v',
+    `${settings.videoBitrateMbps}M`,
+    '-pix_fmt',
+    'yuv420p',
+    '-movflags',
+    '+faststart',
+    ...(hasAudio ? ['-c:a', 'aac', '-b:a', `${settings.audioBitrateKbps}k`, '-shortest'] : ['-an']),
+    outFile,
+  ];
+}
+
+export async function probeEncoderCapabilities(): Promise<EncoderCapabilities> {
+  const hasSharedArrayBuffer = typeof SharedArrayBuffer !== 'undefined';
+  const webCodecsAvailable =
+    typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+
+  const result: EncoderCapabilities = {
+    webCodecsAvailable,
+    hardwareH264: false,
+    softwareH264: false,
+    hardwareVP9: false,
+    hardwareAV1: false,
+    aacEncoder: false,
+    supportedH264Codec: null,
+    sharedArrayBufferAvailable: hasSharedArrayBuffer,
+    userAgentSummary:
+      typeof navigator !== 'undefined'
+        ? navigator.userAgent.match(/(Chrome|Chromium|Edg|Safari|Firefox)\/[\d.]+/)?.[0] || 'Navegador web'
+        : 'Node',
+  };
+
+  if (!webCodecsAvailable) return result;
+
+  const h264Profiles = ['avc1.640033', 'avc1.640028', 'avc1.4d002a', 'avc1.42001f'];
+  for (const codec of h264Profiles) {
+    try {
+      const hw = await VideoEncoder.isConfigSupported({
+        codec,
+        width: 1920,
+        height: 1080,
+        bitrate: 10_000_000,
+        framerate: 30,
+        hardwareAcceleration: 'prefer-hardware',
+      });
+      if (hw.supported) {
+        result.hardwareH264 = true;
+        result.supportedH264Codec = codec;
+        break;
+      }
+    } catch {
+      // Ignore unsupported profile
+    }
+  }
+
+  for (const codec of h264Profiles) {
+    try {
+      const sw = await VideoEncoder.isConfigSupported({
+        codec,
+        width: 1920,
+        height: 1080,
+        bitrate: 10_000_000,
+        framerate: 30,
+        hardwareAcceleration: 'prefer-software',
+      });
+      if (sw.supported) {
+        result.softwareH264 = true;
+        if (!result.supportedH264Codec) result.supportedH264Codec = codec;
+        break;
+      }
+    } catch {
+      // Ignore unsupported profile
+    }
+  }
+
+  try {
+    const vp9 = await VideoEncoder.isConfigSupported({
+      codec: 'vp09.00.41.08',
+      width: 1920,
+      height: 1080,
+      bitrate: 8_000_000,
+      framerate: 30,
+      hardwareAcceleration: 'prefer-hardware',
+    });
+    result.hardwareVP9 = Boolean(vp9.supported);
+  } catch {
+    result.hardwareVP9 = false;
+  }
+
+  try {
+    const av1 = await VideoEncoder.isConfigSupported({
+      codec: 'av01.0.08M.08',
+      width: 1920,
+      height: 1080,
+      bitrate: 6_000_000,
+      framerate: 30,
+      hardwareAcceleration: 'prefer-hardware',
+    });
+    result.hardwareAV1 = Boolean(av1.supported);
+  } catch {
+    result.hardwareAV1 = false;
+  }
+
+  if (typeof AudioEncoder !== 'undefined') {
+    try {
+      const aac = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2',
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: 192_000,
+      });
+      result.aacEncoder = Boolean(aac.supported);
+    } catch {
+      result.aacEncoder = false;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Mixes all unmuted audio clips on the timeline into a single stereo AudioBuffer.
+ */
+export function mixTimelineAudioBuffer(
+  project: EditorProject,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  durationSec: number,
+  sampleRate = 48000
+): AudioBuffer | null {
+  const activeClips = project.audioClips.filter((c) => !c.muted && mediaMap.get(c.assetId)?.audioBuffer);
+  if (activeClips.length === 0 || durationSec <= 0) return null;
+
+  const totalFrames = Math.max(1, Math.ceil(durationSec * sampleRate));
+  const offCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
+  const mix = offCtx.createBuffer(2, totalFrames, sampleRate);
+  const outL = mix.getChannelData(0);
+  const outR = mix.getChannelData(1);
+
+  for (const clip of activeClips) {
+    const buf = mediaMap.get(clip.assetId)?.audioBuffer;
+    if (!buf) continue;
+    const srcL = buf.getChannelData(0);
+    const srcR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : srcL;
+    const srcRate = buf.sampleRate;
+    const clipStartFrame = Math.max(0, Math.floor(clip.start * sampleRate));
+    const clipEndFrame = Math.min(
+      totalFrames,
+      Math.floor((clip.start + (clip.trimEnd - clip.trimStart)) * sampleRate)
+    );
+
+    for (let i = clipStartFrame; i < clipEndFrame; i++) {
+      const t = i / sampleRate;
+      const gain = getAudioGainAtTime(clip, t);
+      if (gain <= 0) continue;
+      const srcTime = clip.trimStart + (t - clip.start);
+      const srcIdx = Math.min(buf.length - 1, Math.max(0, Math.floor(srcTime * srcRate)));
+      outL[i] += srcL[srcIdx] * gain;
+      outR[i] += srcR[srcIdx] * gain;
+    }
+  }
+
+  // Soft limiter to prevent clipping
+  for (let i = 0; i < totalFrames; i++) {
+    outL[i] = Math.max(-0.98, Math.min(0.98, outL[i]));
+    outR[i] = Math.max(-0.98, Math.min(0.98, outR[i]));
+  }
+
+  return mix;
+}
+
+function encodeAudioBufferToWav(buffer: AudioBuffer): Uint8Array {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const sampleRate = buffer.sampleRate;
+  const numSamples = buffer.length;
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const dataSize = numSamples * blockAlign;
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const channels = Array.from({ length: numChannels }, (_, c) => buffer.getChannelData(c));
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      const s = Math.max(-1, Math.min(1, channels[c][i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+let cachedFfmpeg: FFmpeg | null = null;
+let ffmpegLoaded = false;
+
+async function ensureFfmpegLoaded(
+  onProgress: (p: ExportProgress) => void,
+  onLog: (msg: string) => void
+): Promise<FFmpeg> {
+  if (cachedFfmpeg && ffmpegLoaded) return cachedFfmpeg;
+
+  onProgress({
+    phase: 'loading-ffmpeg',
+    percent: 4,
+    message: 'Descargando motor FFmpeg.wasm...',
+  });
+
+  const ffmpeg = new FFmpeg();
+  ffmpeg.on('log', ({ message }) => {
+    if (message.trim()) onLog(message);
+  });
+
+  const baseURL = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
+  const coreURL = await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript');
+  const wasmURL = await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm');
+
+  await ffmpeg.load({ coreURL, wasmURL });
+  cachedFfmpeg = ffmpeg;
+  ffmpegLoaded = true;
+  return ffmpeg;
+}
+
+export async function exportWithWebCodecs(
+  project: EditorProject,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  settings: ExportSettings,
+  onProgress: (p: ExportProgress) => void,
+  signal: AbortSignal
+): Promise<Blob> {
+  const duration = Math.max(0.5, getTotalDuration(project.videoClips, project.audioClips, project.textOverlays));
+  const { width, height } = computeExportDimensions(project.aspectRatio, settings.resolution);
+  const fps = settings.fps;
+  const totalFrames = Math.max(1, Math.ceil(duration * fps));
+
+  const renderCanvas = document.createElement('canvas');
+  renderCanvas.width = width;
+  renderCanvas.height = height;
+  const ctx = renderCanvas.getContext('2d', { alpha: false });
+  if (!ctx) throw new Error('No se pudo crear el contexto de renderizado 2D.');
+
+  const pool = new ScratchCanvasPool();
+
+  onProgress({
+    phase: 'preparing',
+    percent: 2,
+    message: 'Configurando codificador H.264 acelerado por hardware...',
+  });
+
+  // Select best supported H.264 codec
+  const codecCandidates =
+    width * height >= 3840 * 2160
+      ? ['avc1.640033', 'avc1.640034', 'avc1.4d0033']
+      : width * height >= 2560 * 1440
+        ? ['avc1.640032', 'avc1.640033', 'avc1.4d002a']
+        : ['avc1.640028', 'avc1.4d002a', 'avc1.42001f'];
+
+  let chosenCodec: string | null = null;
+  let usedHardware = false;
+
+  const accelerations: HardwareAcceleration[] = settings.preferHardware
+    ? ['prefer-hardware', 'prefer-software']
+    : ['prefer-software'];
+
+  for (const accel of accelerations) {
+    for (const codec of codecCandidates) {
+      try {
+        const res = await VideoEncoder.isConfigSupported({
+          codec,
+          width,
+          height,
+          bitrate: settings.videoBitrateMbps * 1_000_000,
+          framerate: fps,
+          hardwareAcceleration: accel,
+        });
+        if (res.supported) {
+          chosenCodec = codec;
+          usedHardware = accel === 'prefer-hardware';
+          break;
+        }
+      } catch {
+        // continue
+      }
+    }
+    if (chosenCodec) break;
+  }
+
+  if (!chosenCodec) {
+    throw new Error('Tu navegador no admite codificación H.264 vía WebCodecs para esta resolución. Usa FFmpeg.wasm.');
+  }
+
+  // Mix optional audio
+  const mixedAudio = settings.includeAudio
+    ? mixTimelineAudioBuffer(project, mediaMap, duration, 48000)
+    : null;
+
+  let canEncodeAac = false;
+  if (mixedAudio && typeof AudioEncoder !== 'undefined') {
+    try {
+      const aacCheck = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2',
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: settings.audioBitrateKbps * 1000,
+      });
+      canEncodeAac = Boolean(aacCheck.supported);
+    } catch {
+      canEncodeAac = false;
+    }
+  }
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: {
+      codec: 'avc',
+      width,
+      height,
+    },
+    ...(canEncodeAac && mixedAudio
+      ? {
+          audio: {
+            codec: 'aac',
+            numberOfChannels: 2,
+            sampleRate: 48000,
+          },
+        }
+      : {}),
+    fastStart: 'in-memory',
+  });
+
+  let encoderError: Error | null = null;
+  const videoEncoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: (err) => {
+      encoderError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+
+  videoEncoder.configure({
+    codec: chosenCodec,
+    width,
+    height,
+    bitrate: settings.videoBitrateMbps * 1_000_000,
+    framerate: fps,
+    hardwareAcceleration: usedHardware ? 'prefer-hardware' : 'prefer-software',
+    latencyMode: 'quality',
+  });
+
+  const startTs = performance.now();
+  const frameDurationUs = Math.round(1_000_000 / fps);
+
+  try {
+    for (let i = 0; i < totalFrames; i++) {
+      if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+      if (encoderError) throw encoderError;
+
+      const time = i / fps;
+      await seekVideoElementsForTime(project, mediaMap, time);
+      renderCompositeFrame(ctx, project, mediaMap, time, width, height, { pool });
+
+      const frame = new VideoFrame(renderCanvas, {
+        timestamp: i * frameDurationUs,
+        duration: frameDurationUs,
+      });
+
+      const keyFrame = i % (fps * 2) === 0;
+      videoEncoder.encode(frame, { keyFrame });
+      frame.close();
+
+      // Backpressure guard so memory stays flat at 4K
+      while (videoEncoder.encodeQueueSize > 8) {
+        await new Promise((r) => setTimeout(r, 8));
+      }
+
+      if (i % 2 === 0 || i === totalFrames - 1) {
+        const elapsed = (performance.now() - startTs) / 1000;
+        const rate = (i + 1) / Math.max(0.05, elapsed);
+        const remaining = (totalFrames - (i + 1)) / Math.max(0.1, rate);
+        const pct = Math.min(88, Math.round(5 + ((i + 1) / totalFrames) * 83));
+        onProgress({
+          phase: 'encoding',
+          percent: pct,
+          message: usedHardware
+            ? `Codificando con GPU (${width}×${height})...`
+            : `Codificando fotogramas (${width}×${height})...`,
+          currentFrame: i + 1,
+          totalFrames,
+          usedHardware,
+          etaSeconds: Math.max(0, Math.round(remaining)),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+
+    await videoEncoder.flush();
+    videoEncoder.close();
+
+    if (canEncodeAac && mixedAudio) {
+      onProgress({
+        phase: 'muxing',
+        percent: 92,
+        message: 'Codificando y mezclando pista de audio AAC...',
+        usedHardware,
+      });
+
+      const audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+        error: (err) => {
+          encoderError = err instanceof Error ? err : new Error(String(err));
+        },
+      });
+      audioEncoder.configure({
+        codec: 'mp4a.40.2',
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: settings.audioBitrateKbps * 1000,
+      });
+
+      const chL = mixedAudio.getChannelData(0);
+      const chR = mixedAudio.getChannelData(1);
+      const chunkFrames = 1024;
+      for (let offset = 0; offset < mixedAudio.length; offset += chunkFrames) {
+        if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+        const count = Math.min(chunkFrames, mixedAudio.length - offset);
+        const planar = new Float32Array(count * 2);
+        planar.set(chL.subarray(offset, offset + count), 0);
+        planar.set(chR.subarray(offset, offset + count), count);
+
+        const audioData = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 48000,
+          numberOfFrames: count,
+          numberOfChannels: 2,
+          timestamp: Math.round((offset / 48000) * 1_000_000),
+          data: planar,
+        });
+        audioEncoder.encode(audioData);
+        audioData.close();
+      }
+      await audioEncoder.flush();
+      audioEncoder.close();
+    }
+
+    onProgress({
+      phase: 'muxing',
+      percent: 98,
+      message: 'Empaquetando archivo MP4...',
+      usedHardware,
+    });
+    muxer.finalize();
+    pool.dispose();
+
+    return new Blob([target.buffer], { type: 'video/mp4' });
+  } catch (err) {
+    pool.dispose();
+    if (videoEncoder.state !== 'closed') videoEncoder.close();
+    throw err;
+  }
+}
+
+export async function exportWithFfmpegWasm(
+  project: EditorProject,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  settings: ExportSettings,
+  onProgress: (p: ExportProgress) => void,
+  onLog: (msg: string) => void,
+  signal: AbortSignal
+): Promise<Blob> {
+  const duration = Math.max(0.5, getTotalDuration(project.videoClips, project.audioClips, project.textOverlays));
+  const { width, height } = computeExportDimensions(project.aspectRatio, settings.resolution);
+  const fps = settings.format === 'gif' ? Math.min(15, settings.fps) : settings.fps;
+  const totalFrames = Math.max(1, Math.ceil(duration * fps));
+
+  const ffmpeg = await ensureFfmpegLoaded(onProgress, onLog);
+  const renderCanvas = document.createElement('canvas');
+  renderCanvas.width = width;
+  renderCanvas.height = height;
+  const ctx = renderCanvas.getContext('2d', { alpha: false });
+  if (!ctx) throw new Error('No se pudo crear el contexto de renderizado 2D.');
+
+  const pool = new ScratchCanvasPool();
+  const createdFiles: string[] = [];
+
+  try {
+    onProgress({
+      phase: 'rendering',
+      percent: 12,
+      message: `Renderizando ${totalFrames} fotogramas para FFmpeg...`,
+      currentFrame: 0,
+      totalFrames,
+    });
+
+    for (let i = 0; i < totalFrames; i++) {
+      if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+      const time = i / fps;
+      await seekVideoElementsForTime(project, mediaMap, time);
+      renderCompositeFrame(ctx, project, mediaMap, time, width, height, { pool });
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        renderCanvas.toBlob(resolve, 'image/jpeg', 0.92)
+      );
+      if (!blob) throw new Error('Error capturando fotograma para FFmpeg.');
+      const data = new Uint8Array(await blob.arrayBuffer());
+      const frameName = `frame_${String(i).padStart(5, '0')}.jpg`;
+      await ffmpeg.writeFile(frameName, data);
+      createdFiles.push(frameName);
+
+      if (i % 3 === 0 || i === totalFrames - 1) {
+        onProgress({
+          phase: 'rendering',
+          percent: Math.round(12 + ((i + 1) / totalFrames) * 52),
+          message: `Renderizando fotograma ${i + 1} de ${totalFrames}...`,
+          currentFrame: i + 1,
+          totalFrames,
+        });
+      }
+    }
+
+    const mixedAudio =
+      settings.includeAudio && settings.format !== 'gif'
+        ? mixTimelineAudioBuffer(project, mediaMap, duration, 44100)
+        : null;
+
+    if (mixedAudio) {
+      onProgress({
+        phase: 'muxing',
+        percent: 66,
+        message: 'Preparando pista de audio estéreo...',
+      });
+      await ffmpeg.writeFile('mix.wav', encodeAudioBufferToWav(mixedAudio));
+      createdFiles.push('mix.wav');
+    }
+
+    const args = buildFfmpegExportArgs(settings, fps, Boolean(mixedAudio));
+    const outputFile = args[args.length - 1];
+    createdFiles.push(outputFile);
+
+    const progressHandler = ({ progress }: { progress: number }) => {
+      const clamped = Math.max(0, Math.min(1, progress));
+      onProgress({
+        phase: 'encoding',
+        percent: Math.round(68 + clamped * 29),
+        message: `Codificando con FFmpeg.wasm (${Math.round(clamped * 100)}%)...`,
+        usedHardware: false,
+      });
+    };
+
+    ffmpeg.on('progress', progressHandler);
+    onLog(`$ ffmpeg ${args.join(' ')}`);
+    const exitCode = await ffmpeg.exec(args);
+    ffmpeg.off('progress', progressHandler);
+
+    if (exitCode !== 0) {
+      throw new Error(`FFmpeg finalizó con código de error ${exitCode}.`);
+    }
+
+    const outputData = await ffmpeg.readFile(outputFile);
+    const bytes =
+      outputData instanceof Uint8Array
+        ? outputData.slice()
+        : new TextEncoder().encode(String(outputData));
+
+    const mimeMap: Record<ExportSettings['format'], string> = {
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mov: 'video/quicktime',
+      gif: 'image/gif',
+    };
+
+    return new Blob([bytes.buffer as ArrayBuffer], { type: mimeMap[settings.format] });
+  } finally {
+    pool.dispose();
+    for (const file of createdFiles) {
+      await ffmpeg.deleteFile(file).catch(() => {});
+    }
+  }
+}
+
+export function triggerDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 5000);
+}

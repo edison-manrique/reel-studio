@@ -1,0 +1,6 @@
+{
+  "name": "Reel Studio",
+  "description": "Editor de video profesional en el navegador con transiciones, pista de música, textos con Google Fonts, FFmpeg.wasm y exportación en alta resolución acelerada por hardware.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
