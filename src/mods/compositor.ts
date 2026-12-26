@@ -1,15 +1,21 @@
-import { getCanvasFontFallback } from './fonts.ts';
+import { getCanvasFontFallback, type GoogleFontEntry } from './fonts.ts';
 import { renderSynthSceneFrame } from './media-synth.ts';
-import { getTextAnimationState, resolveVideoFrameState } from './timeline.ts';
+import {
+  getOverlayFadeOpacity,
+  getTextAnimationState,
+  resolveVideoFrameState,
+} from './timeline.ts';
 import type {
   AspectRatioId,
   ColorGrade,
   EditorProject,
   ExportResolutionId,
+  ImageOverlay,
   MediaRuntimeEntry,
   TextOverlay,
   TransitionType,
   VideoClip,
+  WatermarkConfig,
 } from './types.ts';
 import { ASPECT_RATIO_OPTIONS } from './types.ts';
 
@@ -101,6 +107,31 @@ export class ScratchCanvasPool {
 
 export const sharedScratchPool = new ScratchCanvasPool();
 
+function snapshotVideoFrame(entry: MediaRuntimeEntry, video: HTMLVideoElement): void {
+  if (typeof document === 'undefined' || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+  try {
+    let cache = entry.lastFrameCanvas;
+    // Cap cached frame at 1280px wide to keep GPU/RAM usage tiny while remaining crisp
+    const scale = Math.min(1, 1280 / Math.max(1, video.videoWidth));
+    const cw = Math.max(2, Math.round(video.videoWidth * scale));
+    const ch = Math.max(2, Math.round(video.videoHeight * scale));
+    if (!cache) {
+      cache = document.createElement('canvas');
+      entry.lastFrameCanvas = cache;
+    }
+    if (cache.width !== cw || cache.height !== ch) {
+      cache.width = cw;
+      cache.height = ch;
+    }
+    const cCtx = cache.getContext('2d');
+    if (cCtx) {
+      cCtx.drawImage(video, 0, 0, cw, ch);
+    }
+  } catch {
+    // Non-fatal: continue drawing live element
+  }
+}
+
 function drawClipContent(
   ctx: CanvasRenderingContext2D,
   clip: VideoClip,
@@ -115,16 +146,30 @@ function drawClipContent(
 
   if (entry?.asset.kind === 'synth-video' && entry.asset.synthScene) {
     renderSynthSceneFrame(ctx, entry.asset.synthScene, sourceTime, width, height);
-  } else if (entry?.videoEl && entry.videoEl.readyState >= 2) {
+  } else if (entry?.videoEl) {
     const v = entry.videoEl;
-    const rect = computeCoverRect(v.videoWidth || width, v.videoHeight || height, width, height);
-    ctx.drawImage(v, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
-  } else if (entry?.imageEl && entry.imageEl.complete) {
+    const canDrawLive = v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !v.seeking;
+    if (canDrawLive) {
+      const rect = computeCoverRect(v.videoWidth, v.videoHeight, width, height);
+      ctx.drawImage(v, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+      snapshotVideoFrame(entry, v);
+    } else if (entry.lastFrameCanvas && entry.lastFrameCanvas.width > 0) {
+      const c = entry.lastFrameCanvas;
+      const rect = computeCoverRect(c.width, c.height, width, height);
+      ctx.drawImage(c, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+    } else if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+      const rect = computeCoverRect(v.videoWidth, v.videoHeight, width, height);
+      ctx.drawImage(v, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+    } else {
+      ctx.fillStyle = '#0f1012';
+      ctx.fillRect(0, 0, width, height);
+    }
+  } else if (entry?.imageEl && entry.imageEl.complete && entry.imageEl.naturalWidth > 0) {
     const img = entry.imageEl;
-    const rect = computeCoverRect(img.naturalWidth || width, img.naturalHeight || height, width, height);
+    const rect = computeCoverRect(img.naturalWidth, img.naturalHeight, width, height);
     ctx.drawImage(img, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
   } else {
-    ctx.fillStyle = '#181a1f';
+    ctx.fillStyle = '#0f1012';
     ctx.fillRect(0, 0, width, height);
   }
 
@@ -224,10 +269,37 @@ function drawTransition(
 
 export interface TextBoxBounds {
   id: string;
+  kind?: 'text' | 'image';
   x: number;
   y: number;
   w: number;
   h: number;
+}
+
+export function computeWatermarkPosition(
+  wm: WatermarkConfig,
+  boxW: number,
+  boxH: number,
+  canvasW: number,
+  canvasH: number
+): { cx: number; cy: number } {
+  const mx = canvasW * Math.max(0, Math.min(0.25, wm.margin ?? 0.04));
+  const my = canvasH * Math.max(0, Math.min(0.25, wm.margin ?? 0.04));
+  switch (wm.position) {
+    case 'top-left':
+      return { cx: mx + boxW * 0.5, cy: my + boxH * 0.5 };
+    case 'top-right':
+      return { cx: canvasW - mx - boxW * 0.5, cy: my + boxH * 0.5 };
+    case 'bottom-left':
+      return { cx: mx + boxW * 0.5, cy: canvasH - my - boxH * 0.5 };
+    case 'bottom-right':
+      return { cx: canvasW - mx - boxW * 0.5, cy: canvasH - my - boxH * 0.5 };
+    case 'center':
+      return { cx: canvasW * 0.5, cy: canvasH * 0.5 };
+    case 'custom':
+    default:
+      return { cx: canvasW * wm.x, cy: canvasH * wm.y };
+  }
 }
 
 export function drawTextOverlay(
@@ -236,14 +308,14 @@ export function drawTextOverlay(
   timelineTime: number,
   width: number,
   height: number,
-  isSelected = false
+  extraFonts: ReadonlyArray<GoogleFontEntry> = []
 ): TextBoxBounds | null {
   const anim = getTextAnimationState(overlay, timelineTime);
   if (anim.opacity <= 0.005 || anim.visibleChars <= 0) return null;
 
   const scaleFactor = Math.min(width, height) / 1080;
   const fontSize = Math.max(12, overlay.fontSize * scaleFactor);
-  const fallback = getCanvasFontFallback(overlay.fontFamily);
+  const fallback = getCanvasFontFallback(overlay.fontFamily, extraFonts);
   const displayText =
     overlay.animation === 'typewriter'
       ? overlay.text.slice(0, anim.visibleChars)
@@ -323,23 +395,11 @@ export function drawTextOverlay(
     ctx.fillText(lines[i], anchorX, ly);
   }
 
-  // Clear shadow before selection outline
-  ctx.shadowColor = 'transparent';
-  ctx.shadowBlur = 0;
-
-  if (isSelected) {
-    ctx.save();
-    ctx.strokeStyle = '#E86F3A';
-    ctx.lineWidth = Math.max(1.5, 2.5 * scaleFactor);
-    ctx.setLineDash([6 * scaleFactor, 4 * scaleFactor]);
-    ctx.strokeRect(-boxW * 0.5 - 4, -boxH * 0.5 - 4, boxW + 8, boxH + 8);
-    ctx.restore();
-  }
-
   ctx.restore();
 
   return {
     id: overlay.id,
+    kind: 'text',
     x: centerX - boxW * 0.5,
     y: centerY - boxH * 0.5,
     w: boxW,
@@ -347,9 +407,98 @@ export function drawTextOverlay(
   };
 }
 
+export function drawImageOverlay(
+  ctx: CanvasRenderingContext2D,
+  overlay: ImageOverlay,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  timelineTime: number,
+  width: number,
+  height: number
+): TextBoxBounds | null {
+  const fade = getOverlayFadeOpacity(
+    overlay.start,
+    overlay.duration,
+    overlay.fadeIn ?? 0,
+    overlay.fadeOut ?? 0,
+    timelineTime
+  );
+  const alpha = fade * Math.max(0, Math.min(1, overlay.opacity ?? 1));
+  if (alpha <= 0.005) return null;
+
+  const entry = mediaMap.get(overlay.assetId);
+  const img = entry?.imageEl;
+  if (!img || !img.complete || img.naturalWidth <= 0) return null;
+
+  const targetW = Math.max(16, width * Math.max(0.05, Math.min(1.5, overlay.scale || 0.25)));
+  const ratio = img.naturalHeight / Math.max(1, img.naturalWidth);
+  const targetH = targetW * ratio;
+  const cx = width * overlay.x;
+  const cy = height * overlay.y;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(cx, cy);
+  if (overlay.rotation) {
+    ctx.rotate((overlay.rotation * Math.PI) / 180);
+  }
+  ctx.drawImage(img, -targetW * 0.5, -targetH * 0.5, targetW, targetH);
+  ctx.restore();
+
+  return {
+    id: overlay.id,
+    kind: 'image',
+    x: cx - targetW * 0.5,
+    y: cy - targetH * 0.5,
+    w: targetW,
+    h: targetH,
+  };
+}
+
+export function drawWatermark(
+  ctx: CanvasRenderingContext2D,
+  wm: WatermarkConfig | undefined,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  width: number,
+  height: number,
+  extraFonts: ReadonlyArray<GoogleFontEntry> = []
+): void {
+  if (!wm || !wm.enabled) return;
+  const opacity = Math.max(0.05, Math.min(1, wm.opacity ?? 0.55));
+  ctx.save();
+  ctx.globalAlpha = opacity;
+
+  if (wm.mode === 'image' && wm.assetId) {
+    const img = mediaMap.get(wm.assetId)?.imageEl;
+    if (img && img.complete && img.naturalWidth > 0) {
+      const boxW = Math.max(20, width * Math.max(0.05, Math.min(0.5, wm.scale || 0.14)));
+      const boxH = boxW * (img.naturalHeight / Math.max(1, img.naturalWidth));
+      const { cx, cy } = computeWatermarkPosition(wm, boxW, boxH, width, height);
+      ctx.drawImage(img, cx - boxW * 0.5, cy - boxH * 0.5, boxW, boxH);
+    }
+  } else if (wm.text.trim()) {
+    const fontSize = Math.max(12, Math.min(width, height) * Math.max(0.025, (wm.scale || 0.16) * 0.34));
+    const fallback = getCanvasFontFallback(wm.fontFamily || 'Montserrat', extraFonts);
+    ctx.font = `700 ${fontSize}px "${wm.fontFamily || 'Montserrat'}", ${fallback}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    const text = wm.text.trim();
+    const boxW = ctx.measureText(text).width;
+    const boxH = fontSize * 1.15;
+    const { cx, cy } = computeWatermarkPosition(wm, boxW, boxH, width, height);
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = Math.max(3, fontSize * 0.25);
+    ctx.shadowOffsetY = 1;
+    ctx.fillStyle = wm.color || '#FFFFFF';
+    ctx.fillText(text, cx, cy);
+  }
+
+  ctx.restore();
+}
+
 export interface RenderFrameOptions {
   selectedTextId?: string | null;
   pool?: ScratchCanvasPool;
+  customFonts?: ReadonlyArray<GoogleFontEntry>;
 }
 
 export function renderCompositeFrame(
@@ -382,21 +531,29 @@ export function renderCompositeFrame(
     drawClipContent(ctx, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height);
   }
 
-  const textBounds: TextBoxBounds[] = [];
-  for (const overlay of project.textOverlays) {
-    const bounds = drawTextOverlay(
-      ctx,
-      overlay,
-      time,
-      width,
-      height,
-      options.selectedTextId === overlay.id
-    );
-    if (bounds) textBounds.push(bounds);
+  const boundsList: TextBoxBounds[] = [];
+
+  // Image overlays sorted by layer (below texts so titles stay readable)
+  const imageOverlays = [...(project.imageOverlays ?? [])].sort(
+    (a, b) => (a.layer ?? 0) - (b.layer ?? 0)
+  );
+  for (const imgOv of imageOverlays) {
+    const bounds = drawImageOverlay(ctx, imgOv, mediaMap, time, width, height);
+    if (bounds) boundsList.push(bounds);
   }
 
+  // Multiple text layers sorted by layer z-order (no dashed orange border!)
+  const textOverlays = [...project.textOverlays].sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0));
+  for (const overlay of textOverlays) {
+    const bounds = drawTextOverlay(ctx, overlay, time, width, height, options.customFonts ?? []);
+    if (bounds) boundsList.push(bounds);
+  }
+
+  // Watermark drawn on top in both live preview & export
+  drawWatermark(ctx, project.watermark, mediaMap, width, height, options.customFonts ?? []);
+
   ctx.restore();
-  return textBounds;
+  return boundsList;
 }
 
 /**

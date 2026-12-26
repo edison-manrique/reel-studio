@@ -6,6 +6,7 @@ import {
   type AudioClip,
   type ColorGrade,
   type EditorProject,
+  type ImageOverlay,
   type SelectionTarget,
   type TextAlignMode,
   type TextAnimation,
@@ -38,7 +39,11 @@ export interface InspectorProps {
   onSplitAudioClip: (id: string) => void;
   onDeleteAudioClip: (id: string) => void;
   onUpdateText: (id: string, patch: Partial<TextOverlay>, recordHistory?: boolean) => void;
+  onDuplicateText: (id: string) => void;
   onDeleteText: (id: string) => void;
+  onUpdateImage: (id: string, patch: Partial<ImageOverlay>, recordHistory?: boolean) => void;
+  onDuplicateImage: (id: string) => void;
+  onDeleteImage: (id: string) => void;
   onFontLoaded: () => void;
 }
 
@@ -64,6 +69,12 @@ export function Inspector(props: InspectorProps) {
     return props.project.textOverlays.find((t) => t.id === sel.id) ?? null;
   });
 
+  const selectedImage = createMemo(() => {
+    const sel = props.selection;
+    if (!sel || sel.kind !== 'image') return null;
+    return (props.project.imageOverlays ?? []).find((t) => t.id === sel.id) ?? null;
+  });
+
   const videoIndex = createMemo(() => {
     const v = selectedVideo();
     if (!v) return -1;
@@ -82,6 +93,7 @@ export function Inspector(props: InspectorProps) {
             <Match when={props.selection?.kind === 'video'}>Clip de video</Match>
             <Match when={props.selection?.kind === 'audio'}>Pista de audio</Match>
             <Match when={props.selection?.kind === 'text'}>Capa de texto</Match>
+            <Match when={props.selection?.kind === 'image'}>Imagen superpuesta</Match>
           </Switch>
         </span>
       </div>
@@ -696,6 +708,73 @@ export function Inspector(props: InspectorProps) {
                   </div>
 
                   <div class={styles.group}>
+                    <h3 class={styles.groupTitle}>Posición y capa</h3>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Posición X</span>
+                        <span class={styles.fieldVal}>{Math.round(txt().x * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(txt().x * 100)}
+                        onInput={(e) =>
+                          props.onUpdateText(
+                            txt().id,
+                            { x: clamp(Number(e.currentTarget.value) / 100, 0.02, 0.98) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Posición Y</span>
+                        <span class={styles.fieldVal}>{Math.round(txt().y * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(txt().y * 100)}
+                        onInput={(e) =>
+                          props.onUpdateText(
+                            txt().id,
+                            { y: clamp(Number(e.currentTarget.value) / 100, 0.02, 0.98) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <div class={styles.btnGrid}>
+                      <button
+                        type="button"
+                        class={styles.actionBtn}
+                        onClick={() => props.onDuplicateText(txt().id)}
+                      >
+                        <CopyIcon size={13} />
+                        <span>Duplicar</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={styles.actionBtn}
+                        onClick={() =>
+                          props.onUpdateText(
+                            txt().id,
+                            { layer: (txt().layer ?? 0) + 1 },
+                            true
+                          )
+                        }
+                      >
+                        <span>Al frente</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class={styles.group}>
                     <h3 class={styles.groupTitle}>Animación y tiempo</h3>
                     <label class={styles.field}>
                       <span class={styles.subtitle}>Entrada / salida</span>
@@ -711,11 +790,65 @@ export function Inspector(props: InspectorProps) {
                         }
                       >
                         <option value="none">Sin animación</option>
-                        <option value="fade">Fundido suave</option>
+                        <option value="fade">Fade in / Fade out</option>
                         <option value="slide-up">Deslizar arriba</option>
                         <option value="pop">Aparición elástica</option>
                         <option value="typewriter">Máquina de escribir</option>
                       </select>
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Fade in</span>
+                        <span class={styles.fieldVal}>{(txt().fadeIn ?? 0.45).toFixed(2)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="3"
+                        step="0.05"
+                        value={txt().fadeIn ?? 0.45}
+                        onInput={(e) =>
+                          props.onUpdateText(txt().id, { fadeIn: Number(e.currentTarget.value) }, false)
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Fade out</span>
+                        <span class={styles.fieldVal}>{(txt().fadeOut ?? 0.35).toFixed(2)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="3"
+                        step="0.05"
+                        value={txt().fadeOut ?? 0.35}
+                        onInput={(e) =>
+                          props.onUpdateText(txt().id, { fadeOut: Number(e.currentTarget.value) }, false)
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Duración animación</span>
+                        <span class={styles.fieldVal}>
+                          {(txt().animDuration ?? (txt().animation === 'typewriter' ? 1.4 : 0.45)).toFixed(2)}s
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.1"
+                        max="4"
+                        step="0.05"
+                        value={txt().animDuration ?? (txt().animation === 'typewriter' ? 1.4 : 0.45)}
+                        onInput={(e) =>
+                          props.onUpdateText(
+                            txt().id,
+                            { animDuration: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
                     </label>
                     <label class={styles.field}>
                       <div class={styles.fieldHead}>
@@ -735,13 +868,13 @@ export function Inspector(props: InspectorProps) {
                     </label>
                     <label class={styles.field}>
                       <div class={styles.fieldHead}>
-                        <span>Duración</span>
+                        <span>Duración total</span>
                         <span class={styles.fieldVal}>{txt().duration.toFixed(1)}s</span>
                       </div>
                       <input
                         type="range"
                         min="0.5"
-                        max="20"
+                        max="30"
                         step="0.1"
                         value={txt().duration}
                         onInput={(e) =>
@@ -757,6 +890,231 @@ export function Inspector(props: InspectorProps) {
                       <TrashIcon size={13} />
                       <span>Eliminar texto</span>
                     </button>
+                  </div>
+                </>
+              )}
+            </Match>
+
+            <Match when={selectedImage()}>
+              {(img) => (
+                <>
+                  <div class={styles.group}>
+                    <h3 class={styles.groupTitle}>{img().name}</h3>
+                    <div class={styles.btnGrid}>
+                      <button
+                        type="button"
+                        class={styles.actionBtn}
+                        onClick={() => props.onDuplicateImage(img().id)}
+                      >
+                        <CopyIcon size={13} />
+                        <span>Duplicar</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={styles.actionBtn}
+                        onClick={() =>
+                          props.onUpdateImage(img().id, { layer: img().layer + 1 }, true)
+                        }
+                      >
+                        <span>Al frente</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class={[styles.actionBtn, styles.dangerBtn]}
+                      onClick={() => props.onDeleteImage(img().id)}
+                    >
+                      <TrashIcon size={13} />
+                      <span>Quitar imagen</span>
+                    </button>
+                  </div>
+
+                  <div class={styles.group}>
+                    <h3 class={styles.groupTitle}>Transformación</h3>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Posición X</span>
+                        <span class={styles.fieldVal}>{Math.round(img().x * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(img().x * 100)}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { x: clamp(Number(e.currentTarget.value) / 100, 0.02, 0.98) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Posición Y</span>
+                        <span class={styles.fieldVal}>{Math.round(img().y * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(img().y * 100)}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { y: clamp(Number(e.currentTarget.value) / 100, 0.02, 0.98) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Escala</span>
+                        <span class={styles.fieldVal}>{Math.round(img().scale * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.05"
+                        max="1.2"
+                        step="0.01"
+                        value={img().scale}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { scale: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Rotación</span>
+                        <span class={styles.fieldVal}>{img().rotation}°</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="-180"
+                        max="180"
+                        step="1"
+                        value={img().rotation}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { rotation: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Opacidad</span>
+                        <span class={styles.fieldVal}>{Math.round(img().opacity * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.05"
+                        max="1"
+                        step="0.02"
+                        value={img().opacity}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { opacity: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div class={styles.group}>
+                    <h3 class={styles.groupTitle}>Tiempo y fundidos</h3>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Fade in</span>
+                        <span class={styles.fieldVal}>{img().fadeIn.toFixed(2)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="3"
+                        step="0.05"
+                        value={img().fadeIn}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { fadeIn: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Fade out</span>
+                        <span class={styles.fieldVal}>{img().fadeOut.toFixed(2)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="3"
+                        step="0.05"
+                        value={img().fadeOut}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { fadeOut: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Inicio</span>
+                        <span class={styles.fieldVal}>{img().start.toFixed(1)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="60"
+                        step="0.1"
+                        value={img().start}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { start: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
+                    <label class={styles.field}>
+                      <div class={styles.fieldHead}>
+                        <span>Duración</span>
+                        <span class={styles.fieldVal}>{img().duration.toFixed(1)}s</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.4"
+                        max="30"
+                        step="0.1"
+                        value={img().duration}
+                        onInput={(e) =>
+                          props.onUpdateImage(
+                            img().id,
+                            { duration: Number(e.currentTarget.value) },
+                            false
+                          )
+                        }
+                      />
+                    </label>
                   </div>
                 </>
               )}

@@ -380,6 +380,7 @@ export async function createMediaAssetFromFile(
   videoEl?: HTMLVideoElement;
   imageEl?: HTMLImageElement;
   audioBuffer?: AudioBuffer;
+  lastFrameCanvas?: HTMLCanvasElement;
 }> {
   const objectUrl = URL.createObjectURL(file);
   const id = `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -392,48 +393,79 @@ export async function createMediaAssetFromFile(
     videoEl.preload = 'auto';
     videoEl.playsInline = true;
     videoEl.muted = true;
-    videoEl.crossOrigin = 'anonymous';
 
     await new Promise<void>((resolve, reject) => {
-      const onLoaded = () => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled && videoEl.readyState >= 1) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      }, 2500);
+      const onReady = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve();
       };
       const onErr = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new Error(`No se pudo cargar el video "${file.name}".`));
       };
       const cleanup = () => {
-        videoEl.removeEventListener('loadedmetadata', onLoaded);
+        clearTimeout(timer);
+        videoEl.removeEventListener('loadeddata', onReady);
+        videoEl.removeEventListener('canplay', onReady);
         videoEl.removeEventListener('error', onErr);
       };
-      videoEl.addEventListener('loadedmetadata', onLoaded);
+      videoEl.addEventListener('loadeddata', onReady);
+      videoEl.addEventListener('canplay', onReady);
       videoEl.addEventListener('error', onErr);
+      videoEl.load();
     });
 
-    // Seek briefly for thumbnail frame
+    // Seek briefly for thumbnail frame and seed lastFrameCanvas so preview never flashes black
     let thumbnailUrl = '';
+    let lastFrameCanvas: HTMLCanvasElement | undefined;
     try {
-      const targetTime = Math.min(0.5, Math.max(0, videoEl.duration * 0.1));
-      videoEl.currentTime = targetTime;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 600);
-        videoEl.addEventListener(
-          'seeked',
-          () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          { once: true }
-        );
-      });
-      const thumb = document.createElement('canvas');
-      thumb.width = 240;
-      thumb.height = 135;
-      const tCtx = thumb.getContext('2d');
-      if (tCtx) {
-        tCtx.drawImage(videoEl, 0, 0, thumb.width, thumb.height);
-        thumbnailUrl = thumb.toDataURL('image/jpeg', 0.8);
+      const targetTime = Math.min(0.25, Math.max(0, videoEl.duration * 0.05));
+      if (targetTime > 0.01) {
+        videoEl.currentTime = targetTime;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 900);
+          videoEl.addEventListener(
+            'seeked',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        const scale = Math.min(1, 1280 / videoEl.videoWidth);
+        const cache = document.createElement('canvas');
+        cache.width = Math.max(2, Math.round(videoEl.videoWidth * scale));
+        cache.height = Math.max(2, Math.round(videoEl.videoHeight * scale));
+        const cCtx = cache.getContext('2d');
+        if (cCtx) {
+          cCtx.drawImage(videoEl, 0, 0, cache.width, cache.height);
+          lastFrameCanvas = cache;
+        }
+
+        const thumb = document.createElement('canvas');
+        thumb.width = 240;
+        thumb.height = 135;
+        const tCtx = thumb.getContext('2d');
+        if (tCtx) {
+          tCtx.drawImage(videoEl, 0, 0, thumb.width, thumb.height);
+          thumbnailUrl = thumb.toDataURL('image/jpeg', 0.8);
+        }
       }
     } catch {
       thumbnailUrl = '';
@@ -452,7 +484,7 @@ export async function createMediaAssetFromFile(
       sizeBytes: file.size,
     };
 
-    return { asset, videoEl };
+    return { asset, videoEl, lastFrameCanvas };
   }
 
   if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name)) {

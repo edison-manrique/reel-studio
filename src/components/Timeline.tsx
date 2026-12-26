@@ -3,6 +3,7 @@ import {
   formatTimecode,
   getAudioClipDuration,
   getVideoClipDuration,
+  packOverlaysIntoLanes,
   pxToTime,
   sliceWaveformPeaks,
   timeToPx,
@@ -15,7 +16,9 @@ import type {
 import styles from '../styles/timeline.module.css';
 import {
   AudioIcon,
+  ImageIcon,
   MediaIcon,
+  PlusIcon,
   ScissorsIcon,
   TextIcon,
   TransitionIcon,
@@ -35,9 +38,12 @@ export interface TimelineProps {
   onTrimVideo: (clipId: string, edge: 'left' | 'right', deltaSec: number) => void;
   onTrimAudio: (clipId: string, edge: 'left' | 'right', deltaSec: number) => void;
   onTrimText: (id: string, edge: 'left' | 'right', deltaSec: number) => void;
+  onTrimImage: (id: string, edge: 'left' | 'right', deltaSec: number) => void;
   onMoveAudio: (clipId: string, newStart: number) => void;
   onMoveText: (id: string, newStart: number) => void;
+  onMoveImage: (id: string, newStart: number) => void;
   onReorderVideo: (fromIndex: number, toIndex: number) => void;
+  onAddTextLayer: () => void;
   onClearAllAudio: () => void;
   onCommitHistory: () => void;
 }
@@ -68,6 +74,20 @@ export function Timeline(props: TimelineProps) {
     for (const a of props.assets) m.set(a.id, a);
     return m;
   });
+
+  const TEXT_ROW_H = 42;
+  const IMG_ROW_H = 40;
+  const packedTexts = createMemo(() => packOverlaysIntoLanes(props.project.textOverlays));
+  const textLaneHeight = createMemo(() =>
+    Math.max(52, packedTexts().laneCount * TEXT_ROW_H + 8)
+  );
+  const packedImages = createMemo(() =>
+    packOverlaysIntoLanes(props.project.imageOverlays ?? [])
+  );
+  const hasImageOverlays = createMemo(() => (props.project.imageOverlays ?? []).length > 0);
+  const imageLaneHeight = createMemo(() =>
+    Math.max(44, packedImages().laneCount * IMG_ROW_H + 8)
+  );
 
   const startDrag = (
     e: PointerEvent,
@@ -161,10 +181,33 @@ export function Timeline(props: TimelineProps) {
       <div class={styles.body}>
         <div class={styles.trackHeaders}>
           <div class={styles.rulerSpacer} />
-          <div class={[styles.trackHeader, styles.trackHeaderText]}>
+          <div
+            class={[styles.trackHeader, styles.trackHeaderText]}
+            style={{ height: `${textLaneHeight()}px` }}
+          >
             <span>Texto</span>
-            <TextIcon size={14} />
+            <div class={styles.trackHeaderGroup}>
+              <button
+                type="button"
+                class={styles.trackAddBtn}
+                aria-label="Añadir nueva capa de texto"
+                title="Añadir capa de texto"
+                onClick={() => props.onAddTextLayer()}
+              >
+                <PlusIcon size={12} />
+              </button>
+              <TextIcon size={14} />
+            </div>
           </div>
+          <Show when={hasImageOverlays()}>
+            <div
+              class={[styles.trackHeader, styles.trackHeaderImage]}
+              style={{ height: `${imageLaneHeight()}px` }}
+            >
+              <span>Imagen</span>
+              <ImageIcon size={14} />
+            </div>
+          </Show>
           <div class={[styles.trackHeader, styles.trackHeaderVideo]}>
             <span>Video</span>
             <MediaIcon size={14} />
@@ -216,78 +259,195 @@ export function Timeline(props: TimelineProps) {
               </For>
             </div>
 
-            {/* Text Track (T1) */}
-            <div class={[styles.lane, styles.laneText]} data-testid="track-text">
-              <For each={props.project.textOverlays} keyed={(t) => t.id}>
-                {(txt) => (
-                  <div
-                    role="button"
-                    tabindex={0}
-                    data-testid="timeline-text-clip"
-                    class={[
-                      styles.clip,
-                      styles.clipText,
-                      {
-                        [styles.clipSelected]:
-                          props.selection?.kind === 'text' && props.selection.id === txt().id,
-                      },
-                    ]}
-                    style={{
-                      left: `${timeToPx(txt().start, zoom())}px`,
-                      width: `${Math.max(28, timeToPx(txt().duration, zoom()))}px`,
-                    }}
-                    aria-label={`Texto ${txt().text}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      props.onSelect({ kind: 'text', id: txt().id });
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        props.onSelect({ kind: 'text', id: txt().id });
-                      }
-                    }}
-                    onPointerDown={(e) => {
-                      props.onSelect({ kind: 'text', id: txt().id });
-                      let currentStart = txt().start;
-                      startDrag(
-                        e,
-                        (dx) => {
-                          currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
-                          props.onMoveText(txt().id, currentStart);
+            {/* Text Track (Multi-layer auto-stacked) */}
+            <div
+              class={[styles.lane, styles.laneText]}
+              data-testid="track-text"
+              style={{ height: `${textLaneHeight()}px` }}
+            >
+              <For each={packedTexts().packed} keyed={(entry) => entry.item.id}>
+                {(entry) => {
+                  const txt = () => entry().item;
+                  const topPx = () => 4 + entry().lane * TEXT_ROW_H;
+                  return (
+                    <div
+                      role="button"
+                      tabindex={0}
+                      data-testid="timeline-text-clip"
+                      class={[
+                        styles.clip,
+                        styles.clipText,
+                        {
+                          [styles.clipSelected]:
+                            props.selection?.kind === 'text' && props.selection.id === txt().id,
                         },
-                        () => props.onCommitHistory()
-                      );
-                    }}
-                  >
-                    <div
-                      class={[styles.trimHandle, styles.trimLeft]}
-                      onPointerDown={(e) =>
+                      ]}
+                      style={{
+                        left: `${timeToPx(txt().start, zoom())}px`,
+                        width: `${Math.max(28, timeToPx(txt().duration, zoom()))}px`,
+                        top: `${topPx()}px`,
+                        bottom: 'auto',
+                        height: `${TEXT_ROW_H - 4}px`,
+                      }}
+                      aria-label={`Texto ${txt().text}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        props.onSelect({ kind: 'text', id: txt().id });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          props.onSelect({ kind: 'text', id: txt().id });
+                        }
+                      }}
+                      onPointerDown={(e) => {
+                        props.onSelect({ kind: 'text', id: txt().id });
+                        let currentStart = txt().start;
                         startDrag(
                           e,
-                          (dx) => props.onTrimText(txt().id, 'left', pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)),
+                          (dx) => {
+                            currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
+                            props.onMoveText(txt().id, currentStart);
+                          },
                           () => props.onCommitHistory()
-                        )
-                      }
-                    />
-                    <div class={styles.clipContent}>
-                      <span class={styles.clipTitle}>{txt().text}</span>
-                      <span class={styles.clipDur}>{txt().fontFamily}</span>
+                        );
+                      }}
+                    >
+                      <div
+                        class={[styles.trimHandle, styles.trimLeft]}
+                        onPointerDown={(e) =>
+                          startDrag(
+                            e,
+                            (dx) =>
+                              props.onTrimText(
+                                txt().id,
+                                'left',
+                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
+                              ),
+                            () => props.onCommitHistory()
+                          )
+                        }
+                      />
+                      <div class={styles.clipContent}>
+                        <span class={styles.clipTitle}>{txt().text}</span>
+                        <span class={styles.clipDur}>{txt().fontFamily}</span>
+                      </div>
+                      <div
+                        class={[styles.trimHandle, styles.trimRight]}
+                        onPointerDown={(e) =>
+                          startDrag(
+                            e,
+                            (dx) =>
+                              props.onTrimText(
+                                txt().id,
+                                'right',
+                                pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
+                              ),
+                            () => props.onCommitHistory()
+                          )
+                        }
+                      />
                     </div>
-                    <div
-                      class={[styles.trimHandle, styles.trimRight]}
-                      onPointerDown={(e) =>
-                        startDrag(
-                          e,
-                          (dx) => props.onTrimText(txt().id, 'right', pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)),
-                          () => props.onCommitHistory()
-                        )
-                      }
-                    />
-                  </div>
-                )}
+                  );
+                }}
               </For>
             </div>
+
+            {/* Image Overlays Track (shown when image overlays exist) */}
+            <Show when={hasImageOverlays()}>
+              <div
+                class={[styles.lane, styles.laneImage]}
+                data-testid="track-image"
+                style={{ height: `${imageLaneHeight()}px` }}
+              >
+                <For each={packedImages().packed} keyed={(entry) => entry.item.id}>
+                  {(entry) => {
+                    const img = () => entry().item;
+                    const topPx = () => 4 + entry().lane * IMG_ROW_H;
+                    return (
+                      <div
+                        role="button"
+                        tabindex={0}
+                        data-testid="timeline-image-clip"
+                        class={[
+                          styles.clip,
+                          styles.clipImage,
+                          {
+                            [styles.clipSelected]:
+                              props.selection?.kind === 'image' && props.selection.id === img().id,
+                          },
+                        ]}
+                        style={{
+                          left: `${timeToPx(img().start, zoom())}px`,
+                          width: `${Math.max(28, timeToPx(img().duration, zoom()))}px`,
+                          top: `${topPx()}px`,
+                          bottom: 'auto',
+                          height: `${IMG_ROW_H - 4}px`,
+                        }}
+                        aria-label={`Imagen ${img().name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          props.onSelect({ kind: 'image', id: img().id });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            props.onSelect({ kind: 'image', id: img().id });
+                          }
+                        }}
+                        onPointerDown={(e) => {
+                          props.onSelect({ kind: 'image', id: img().id });
+                          let currentStart = img().start;
+                          startDrag(
+                            e,
+                            (dx) => {
+                              currentStart = Math.max(0, currentStart + pxToTime(dx, zoom()));
+                              props.onMoveImage(img().id, currentStart);
+                            },
+                            () => props.onCommitHistory()
+                          );
+                        }}
+                      >
+                        <div
+                          class={[styles.trimHandle, styles.trimLeft]}
+                          onPointerDown={(e) =>
+                            startDrag(
+                              e,
+                              (dx) =>
+                                props.onTrimImage(
+                                  img().id,
+                                  'left',
+                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
+                                ),
+                              () => props.onCommitHistory()
+                            )
+                          }
+                        />
+                        <div class={styles.clipContent}>
+                          <span class={styles.clipTitle}>{img().name}</span>
+                          <span class={styles.clipDur}>{formatTimecode(img().duration)}</span>
+                        </div>
+                        <div
+                          class={[styles.trimHandle, styles.trimRight]}
+                          onPointerDown={(e) =>
+                            startDrag(
+                              e,
+                              (dx) =>
+                                props.onTrimImage(
+                                  img().id,
+                                  'right',
+                                  pxToTime(Math.abs(dx), zoom()) * Math.sign(dx)
+                                ),
+                              () => props.onCommitHistory()
+                            )
+                          }
+                        />
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
 
             {/* Video Track (V1) */}
             <div class={[styles.lane, styles.laneVideo]} data-testid="track-video">

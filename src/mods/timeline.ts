@@ -1,6 +1,7 @@
 import type {
   AudioClip,
   EditorProject,
+  ImageOverlay,
   TextOverlay,
   TimelineFrameState,
   VideoClip,
@@ -92,7 +93,8 @@ export function getVideoTrackDuration(clips: VideoClip[]): number {
 export function getTotalDuration(
   videoClips: VideoClip[],
   audioClips: AudioClip[],
-  textOverlays: TextOverlay[]
+  textOverlays: TextOverlay[],
+  imageOverlays: ImageOverlay[] = []
 ): number {
   let maxEnd = getVideoTrackDuration(videoClips);
   for (const audio of audioClips) {
@@ -101,6 +103,10 @@ export function getTotalDuration(
   }
   for (const overlay of textOverlays) {
     const end = overlay.start + Math.max(0.2, overlay.duration);
+    if (end > maxEnd) maxEnd = end;
+  }
+  for (const img of imageOverlays) {
+    const end = img.start + Math.max(0.2, img.duration);
     if (end > maxEnd) maxEnd = end;
   }
   return maxEnd;
@@ -401,6 +407,27 @@ export interface TextAnimationState {
   visibleChars: number;
 }
 
+export function getOverlayFadeOpacity(
+  start: number,
+  duration: number,
+  fadeIn: number,
+  fadeOut: number,
+  timelineTime: number
+): number {
+  const local = timelineTime - start;
+  if (local < 0 || local > duration) return 0;
+  let alpha = 1;
+  if (fadeIn > 0 && local < fadeIn) {
+    const p = clamp(local / fadeIn, 0, 1);
+    alpha = Math.min(alpha, 1 - Math.pow(1 - p, 2));
+  }
+  if (fadeOut > 0 && duration - local < fadeOut) {
+    const p = clamp((duration - local) / fadeOut, 0, 1);
+    alpha = Math.min(alpha, p * p);
+  }
+  return clamp(alpha, 0, 1);
+}
+
 export function getTextAnimationState(
   overlay: TextOverlay,
   timelineTime: number
@@ -411,21 +438,40 @@ export function getTextAnimationState(
     return { opacity: 0, offsetX: 0, offsetY: 0, scale: 1, visibleChars: 0 };
   }
 
-  const animIn = Math.min(0.45, overlay.duration * 0.25);
-  const animOut = Math.min(0.35, overlay.duration * 0.2);
+  const maxHalf = overlay.duration * 0.5;
+  const fadeInSec =
+    overlay.fadeIn !== undefined
+      ? clamp(overlay.fadeIn, 0, Math.min(5, overlay.duration))
+      : Math.min(0.45, overlay.duration * 0.25);
+  const fadeOutSec =
+    overlay.fadeOut !== undefined
+      ? clamp(overlay.fadeOut, 0, Math.min(5, overlay.duration))
+      : Math.min(0.35, overlay.duration * 0.2);
+
+  const animDuration =
+    overlay.animDuration !== undefined
+      ? clamp(overlay.animDuration, 0.05, Math.max(0.05, overlay.duration))
+      : overlay.animation === 'typewriter'
+        ? Math.min(1.4, overlay.duration * 0.65)
+        : Math.min(0.45, Math.max(0.15, maxHalf));
 
   let exitOpacity = 1;
-  if (animOut > 0 && overlay.duration - local < animOut) {
-    exitOpacity = clamp((overlay.duration - local) / animOut, 0, 1);
+  if (fadeOutSec > 0 && overlay.duration - local < fadeOutSec) {
+    exitOpacity = clamp((overlay.duration - local) / fadeOutSec, 0, 1);
   }
 
-  const inProgress = animIn > 0 ? clamp(local / animIn, 0, 1) : 1;
+  let enterOpacity = 1;
+  if (fadeInSec > 0 && local < fadeInSec) {
+    enterOpacity = clamp(local / fadeInSec, 0, 1);
+  }
+
+  const inProgress = animDuration > 0 ? clamp(local / animDuration, 0, 1) : 1;
   const eased = 1 - Math.pow(1 - inProgress, 3);
 
   switch (overlay.animation) {
     case 'fade':
       return {
-        opacity: Math.min(eased, exitOpacity),
+        opacity: Math.min(enterOpacity, exitOpacity),
         offsetX: 0,
         offsetY: 0,
         scale: 1,
@@ -433,7 +479,7 @@ export function getTextAnimationState(
       };
     case 'slide-up':
       return {
-        opacity: Math.min(eased, exitOpacity),
+        opacity: Math.min(overlay.fadeIn !== undefined ? enterOpacity : eased, exitOpacity),
         offsetX: 0,
         offsetY: (1 - eased) * 0.06,
         scale: 1,
@@ -441,17 +487,19 @@ export function getTextAnimationState(
       };
     case 'pop':
       return {
-        opacity: Math.min(clamp(inProgress * 1.6, 0, 1), exitOpacity),
+        opacity: Math.min(
+          overlay.fadeIn !== undefined ? enterOpacity : clamp(inProgress * 1.6, 0, 1),
+          exitOpacity
+        ),
         offsetX: 0,
         offsetY: 0,
         scale: 0.72 + 0.28 * (1 + Math.sin(eased * Math.PI) * 0.14 * (1 - eased)) * eased,
         visibleChars: totalChars,
       };
     case 'typewriter': {
-      const revealSpan = Math.min(1.4, overlay.duration * 0.65);
-      const ratio = revealSpan > 0 ? clamp(local / revealSpan, 0, 1) : 1;
+      const ratio = animDuration > 0 ? clamp(local / animDuration, 0, 1) : 1;
       return {
-        opacity: exitOpacity,
+        opacity: Math.min(overlay.fadeIn !== undefined ? enterOpacity : 1, exitOpacity),
         offsetX: 0,
         offsetY: 0,
         scale: 1,
@@ -461,13 +509,55 @@ export function getTextAnimationState(
     case 'none':
     default:
       return {
-        opacity: 1,
+        opacity: Math.min(
+          overlay.fadeIn !== undefined ? enterOpacity : 1,
+          overlay.fadeOut !== undefined ? exitOpacity : 1
+        ),
         offsetX: 0,
         offsetY: 0,
         scale: 1,
         visibleChars: totalChars,
       };
   }
+}
+
+export interface PackedOverlayLaneItem<T> {
+  item: T;
+  lane: number;
+}
+
+/**
+ * Packs overlapping overlays into stacked non-overlapping sub-lanes so multiple
+ * simultaneous text or image layers remain clearly visible and editable.
+ */
+export function packOverlaysIntoLanes<T extends { id: string; start: number; duration: number; layer?: number }>(
+  items: ReadonlyArray<T>
+): { packed: PackedOverlayLaneItem<T>[]; laneCount: number } {
+  if (items.length === 0) return { packed: [], laneCount: 1 };
+  const sorted = [...items].sort((a, b) => a.start - b.start || (a.layer ?? 0) - (b.layer ?? 0));
+  const laneEnds: number[] = [];
+  const laneMap = new Map<string, number>();
+
+  for (const item of sorted) {
+    let assigned = -1;
+    for (let i = 0; i < laneEnds.length; i++) {
+      if (item.start >= laneEnds[i] - 0.02) {
+        assigned = i;
+        break;
+      }
+    }
+    if (assigned === -1) {
+      assigned = laneEnds.length;
+      laneEnds.push(0);
+    }
+    laneEnds[assigned] = item.start + Math.max(0.2, item.duration);
+    laneMap.set(item.id, assigned);
+  }
+
+  return {
+    packed: items.map((item) => ({ item, lane: laneMap.get(item.id) ?? 0 })),
+    laneCount: Math.max(1, laneEnds.length),
+  };
 }
 
 export function timeToPx(seconds: number, zoomPxPerSec: number): number {
@@ -497,6 +587,10 @@ export function collectSnapPoints(
     if (txt.id === excludeId) continue;
     points.push(txt.start, txt.start + txt.duration);
   }
+  for (const img of project.imageOverlays ?? []) {
+    if (img.id === excludeId) continue;
+    points.push(img.start, img.start + img.duration);
+  }
   return points;
 }
 
@@ -523,6 +617,8 @@ export function cloneProject(project: EditorProject): EditorProject {
     videoClips: project.videoClips.map((c) => ({ ...c, colorGrade: { ...c.colorGrade } })),
     audioClips: project.audioClips.map((a) => ({ ...a })),
     textOverlays: project.textOverlays.map((t) => ({ ...t })),
+    imageOverlays: (project.imageOverlays ?? []).map((i) => ({ ...i })),
+    watermark: project.watermark ? { ...project.watermark } : undefined,
   };
 }
 

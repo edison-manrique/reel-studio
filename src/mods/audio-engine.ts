@@ -115,16 +115,20 @@ export class StudioAudioEngine {
       video.volume = Math.max(0, Math.min(1, clip.volume));
 
       const drift = Math.abs(video.currentTime - sourceTime);
+      const safeTarget = Math.max(
+        0,
+        Math.min(Number.isFinite(video.duration) && video.duration > 0 ? video.duration - 0.01 : sourceTime, sourceTime)
+      );
       if (isPlaying) {
         if (video.paused || this.lastVideoClipId !== clip.id) {
-          if (drift > 0.12) video.currentTime = sourceTime;
+          if (drift > 0.16 && !video.seeking) video.currentTime = safeTarget;
           void video.play().catch(() => {});
-        } else if (drift > 0.25) {
-          video.currentTime = sourceTime;
+        } else if (drift > 0.4 && !video.seeking) {
+          video.currentTime = safeTarget;
         }
       } else {
         if (!video.paused) video.pause();
-        if (drift > 0.04) video.currentTime = sourceTime;
+        if (drift > 0.05 && !video.seeking) video.currentTime = safeTarget;
       }
     };
 

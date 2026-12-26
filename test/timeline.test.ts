@@ -6,9 +6,11 @@ import {
   duplicateVideoClip,
   formatTimecode,
   getAudioGainAtTime,
+  getOverlayFadeOpacity,
   getTextAnimationState,
   getTotalDuration,
   getVideoClipDuration,
+  packOverlaysIntoLanes,
   recalculateClipStarts,
   reorderVideoClip,
   resolveVideoFrameState,
@@ -203,3 +205,55 @@ test('sliceWaveformPeaks slices proportionally and caps output buckets', () => {
   assert.deepEqual(sliceWaveformPeaks([], 0, 5, 5, 10), []);
 });
 
+test('getOverlayFadeOpacity ramps in, holds at 1, and fades out cleanly', () => {
+  assert.equal(getOverlayFadeOpacity(2, 5, 1, 1, 1.5), 0);
+  const fadeInMid = getOverlayFadeOpacity(2, 5, 1, 1, 2.5);
+  assert.ok(fadeInMid > 0 && fadeInMid < 1);
+  assert.equal(getOverlayFadeOpacity(2, 5, 1, 1, 4.5), 1);
+  const fadeOutMid = getOverlayFadeOpacity(2, 5, 1, 1, 6.5);
+  assert.ok(fadeOutMid > 0 && fadeOutMid < 1);
+  assert.equal(getOverlayFadeOpacity(2, 5, 1, 1, 7.2), 0);
+});
+
+test('packOverlaysIntoLanes stacks overlapping overlays and reuses lanes when non-overlapping', () => {
+  const result = packOverlaysIntoLanes([
+    { id: 't1', start: 0, duration: 4, layer: 0 },
+    { id: 't2', start: 1, duration: 4, layer: 1 },
+    { id: 't3', start: 4.5, duration: 2, layer: 2 },
+  ]);
+  assert.equal(result.laneCount, 2);
+  const byId = new Map(result.packed.map((p) => [p.item.id, p.lane]));
+  assert.equal(byId.get('t1'), 0);
+  assert.equal(byId.get('t2'), 1);
+  assert.equal(byId.get('t3'), 0);
+});
+
+test('getTextAnimationState honors custom fadeIn, fadeOut, and animDuration', () => {
+  const overlay: TextOverlay = {
+    id: 't_custom',
+    text: 'Reel Studio',
+    start: 1,
+    duration: 6,
+    fontFamily: 'Montserrat',
+    fontSize: 64,
+    fontWeight: 700,
+    color: '#fff',
+    backgroundColor: '#000',
+    backgroundOpacity: 0,
+    strokeColor: '#000',
+    strokeWidth: 0,
+    shadow: false,
+    align: 'center',
+    x: 0.5,
+    y: 0.5,
+    lineHeight: 1.2,
+    letterSpacing: 0,
+    animation: 'fade',
+    fadeIn: 2,
+    fadeOut: 2,
+    animDuration: 1.5,
+  };
+  assert.ok(Math.abs(getTextAnimationState(overlay, 2).opacity - 0.5) < 0.001);
+  assert.equal(getTextAnimationState(overlay, 4).opacity, 1);
+  assert.ok(Math.abs(getTextAnimationState(overlay, 6).opacity - 0.5) < 0.001);
+});

@@ -94,7 +94,11 @@
 }
 
 .trackHeaderText {
-  height: 54px;
+  min-height: 52px;
+}
+
+.trackHeaderImage {
+  min-height: 44px;
 }
 
 .trackHeaderVideo {
@@ -125,6 +129,22 @@
 .trackClearBtn:hover {
   color: #f08a86;
   background: rgba(217, 83, 79, 0.16);
+}
+
+.trackAddBtn {
+  width: 20px;
+  height: 20px;
+  border-radius: 3px;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.trackAddBtn:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .scrollArea {
@@ -181,7 +201,11 @@
 }
 
 .laneText {
-  height: 54px;
+  min-height: 52px;
+}
+
+.laneImage {
+  min-height: 44px;
 }
 
 .laneVideo {
@@ -298,6 +322,11 @@
 .clipText {
   background: var(--track-text-bg);
   border-color: var(--track-text-border);
+}
+
+.clipImage {
+  background: #2b273c;
+  border-color: #5b4d82;
 }
 
 .trimHandle {

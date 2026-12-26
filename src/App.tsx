@@ -38,10 +38,12 @@ import {
 } from './mods/timeline.ts';
 import {
   DEFAULT_COLOR_GRADE,
+  DEFAULT_WATERMARK,
   type AspectRatioId,
   type AudioClip,
   type ColorGrade,
   type EditorProject,
+  type ImageOverlay,
   type MediaAsset,
   type MediaRuntimeEntry,
   type SelectionTarget,
@@ -49,6 +51,7 @@ import {
   type TextOverlay,
   type TransitionType,
   type VideoClip,
+  type WatermarkConfig,
 } from './mods/types.ts';
 import styles from './styles/app.module.css';
 
@@ -79,6 +82,7 @@ export default function App() {
   const [historyTick, setHistoryTick] = createSignal(0);
 
   let fileInputRef: HTMLInputElement | undefined;
+  let uploadPurpose: 'media' | 'overlay-image' | 'watermark-image' = 'media';
   let toggleFullscreenFn: (() => void) | null = null;
   let rafId = 0;
   let lastFrameTs = 0;
@@ -91,7 +95,8 @@ export default function App() {
       getTotalDuration(
         project().videoClips,
         project().audioClips,
-        project().textOverlays
+        project().textOverlays,
+        project().imageOverlays ?? []
       )
     )
   );
@@ -277,8 +282,12 @@ export default function App() {
     showToast('Cambio rehecho');
   };
 
-  const handleRequestUpload = (accept: string) => {
+  const handleRequestUpload = (
+    accept: string,
+    purpose: 'media' | 'overlay-image' | 'watermark-image' = 'media'
+  ) => {
     if (!fileInputRef) return;
+    uploadPurpose = purpose;
     fileInputRef.accept = accept;
     fileInputRef.value = '';
     fileInputRef.click();
@@ -286,14 +295,30 @@ export default function App() {
 
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const purpose = uploadPurpose;
+    uploadPurpose = 'media';
     let added = 0;
     for (const file of Array.from(files)) {
       try {
         const entry = await createMediaAssetFromFile(file);
+        if (entry.videoEl) {
+          const repaint = () => setRenderVersion((v) => v + 1);
+          entry.videoEl.addEventListener('loadeddata', repaint);
+          entry.videoEl.addEventListener('seeked', repaint);
+        }
         mediaMap.set(entry.asset.id, entry);
         setAssets((prev) => [entry.asset, ...prev]);
         if (entry.asset.kind === 'audio') {
           addAudioAssetToTimeline(entry.asset.id);
+        } else if (entry.asset.kind === 'image' && purpose === 'overlay-image') {
+          addImageOverlayAsset(entry.asset.id);
+        } else if (entry.asset.kind === 'image' && purpose === 'watermark-image') {
+          handleUpdateWatermark({
+            enabled: true,
+            mode: 'image',
+            assetId: entry.asset.id,
+          });
+          showToast(`Marca de agua actualizada: ${entry.asset.name}`);
         } else {
           addVideoAssetToTimeline(entry.asset.id);
         }
@@ -304,7 +329,11 @@ export default function App() {
     }
     if (added > 0) {
       setRenderVersion((v) => v + 1);
-      showToast(added === 1 ? 'Archivo añadido a la línea de tiempo' : `${added} archivos añadidos`);
+      if (purpose === 'media') {
+        showToast(
+          added === 1 ? 'Archivo añadido a la línea de tiempo' : `${added} archivos añadidos`
+        );
+      }
     }
   };
 
@@ -396,10 +425,138 @@ export default function App() {
     showToast(type === 'none' ? 'Corte directo aplicado' : 'Transición aplicada');
   };
 
+  const addImageOverlayAsset = (assetId: string) => {
+    const entry = mediaMap.get(assetId);
+    if (!entry || entry.asset.kind !== 'image') return;
+    const id = createId('imgov');
+    const startAt = clamp(playhead(), 0, Math.max(0, totalDuration()));
+    commitChange((draft) => {
+      const list = draft.imageOverlays ?? [];
+      const maxLayer = list.reduce((m, o) => Math.max(m, o.layer ?? 0), -1);
+      const overlay: ImageOverlay = {
+        id,
+        assetId,
+        name: entry.asset.name,
+        start: Number(startAt.toFixed(2)),
+        duration: 4,
+        x: 0.5,
+        y: 0.5,
+        scale: 0.28,
+        opacity: 1,
+        rotation: 0,
+        fadeIn: 0.35,
+        fadeOut: 0.35,
+        layer: maxLayer + 1,
+      };
+      draft.imageOverlays = [...list, overlay];
+      return draft;
+    });
+    setSelection({ kind: 'image', id });
+    setRenderVersion((v) => v + 1);
+    showToast(`Imagen superpuesta: ${entry.asset.name}`);
+  };
+
+  const handleUpdateWatermark = (patch: Partial<WatermarkConfig>) => {
+    liveChange((draft) => {
+      draft.watermark = {
+        ...(draft.watermark ?? { ...DEFAULT_WATERMARK }),
+        ...patch,
+      };
+      return draft;
+    });
+    setRenderVersion((v) => v + 1);
+  };
+
+  const handleUpdateText = (id: string, patch: Partial<TextOverlay>, recordHistory = false) => {
+    const fn = recordHistory ? commitChange : liveChange;
+    fn((draft) => {
+      const txt = draft.textOverlays.find((t) => t.id === id);
+      if (txt) Object.assign(txt, patch);
+      return draft;
+    });
+    if (recordHistory) commitDragEnd();
+  };
+
+  const handleDuplicateText = (id: string) => {
+    const orig = project().textOverlays.find((t) => t.id === id);
+    if (!orig) return;
+    const newId = createId('txt');
+    commitChange((draft) => {
+      const maxLayer = draft.textOverlays.reduce((m, o) => Math.max(m, o.layer ?? 0), -1);
+      draft.textOverlays.push({
+        ...orig,
+        id: newId,
+        x: clamp(orig.x + 0.03, 0.08, 0.92),
+        y: clamp(orig.y + 0.03, 0.08, 0.92),
+        layer: maxLayer + 1,
+      });
+      return draft;
+    });
+    setSelection({ kind: 'text', id: newId });
+    showToast('Capa de texto duplicada');
+  };
+
+  const handleDeleteText = (id: string) => {
+    commitChange((draft) => ({
+      ...draft,
+      textOverlays: draft.textOverlays.filter((t) => t.id !== id),
+    }));
+    if (selection()?.kind === 'text' && (selection() as { kind: 'text'; id: string }).id === id) {
+      setSelection(null);
+    }
+    showToast('Capa de texto eliminada');
+  };
+
+  const handleUpdateImage = (id: string, patch: Partial<ImageOverlay>, recordHistory = false) => {
+    const fn = recordHistory ? commitChange : liveChange;
+    fn((draft) => {
+      const img = (draft.imageOverlays ?? []).find((o) => o.id === id);
+      if (img) Object.assign(img, patch);
+      return draft;
+    });
+    if (recordHistory) commitDragEnd();
+  };
+
+  const handleDuplicateImage = (id: string) => {
+    const orig = (project().imageOverlays ?? []).find((o) => o.id === id);
+    if (!orig) return;
+    const newId = createId('imgov');
+    commitChange((draft) => {
+      const list = draft.imageOverlays ?? [];
+      const maxLayer = list.reduce((m, o) => Math.max(m, o.layer ?? 0), -1);
+      draft.imageOverlays = [
+        ...list,
+        {
+          ...orig,
+          id: newId,
+          x: clamp(orig.x + 0.04, 0.08, 0.92),
+          y: clamp(orig.y + 0.04, 0.08, 0.92),
+          layer: maxLayer + 1,
+        },
+      ];
+      return draft;
+    });
+    setSelection({ kind: 'image', id: newId });
+    showToast('Imagen superpuesta duplicada');
+  };
+
+  const handleDeleteImage = (id: string) => {
+    commitChange((draft) => ({
+      ...draft,
+      imageOverlays: (draft.imageOverlays ?? []).filter((o) => o.id !== id),
+    }));
+    if (selection()?.kind === 'image' && (selection() as { kind: 'image'; id: string }).id === id) {
+      setSelection(null);
+    }
+    showToast('Imagen superpuesta eliminada');
+  };
+
   const addTextWithFont = (family: string) => {
     const id = createId('txt');
     const startAt = clamp(playhead(), 0, Math.max(0, totalDuration()));
     commitChange((draft) => {
+      const maxLayer = draft.textOverlays.reduce((m, o) => Math.max(m, o.layer ?? 0), -1);
+      const offsetY = clamp(0.52 + ((draft.textOverlays.length % 3) - 1) * 0.09, 0.16, 0.84);
       const overlay: TextOverlay = {
         id,
         text: 'Tu título aquí',
@@ -416,17 +573,21 @@ export default function App() {
         shadow: true,
         align: 'center',
         x: 0.5,
-        y: 0.52,
+        y: offsetY,
         lineHeight: 1.15,
         letterSpacing: 0.5,
         animation: 'fade',
+        fadeIn: 0.4,
+        fadeOut: 0.35,
+        animDuration: 0.45,
+        layer: maxLayer + 1,
       };
       draft.textOverlays.push(overlay);
       return draft;
     });
     setSelection({ kind: 'text', id });
     void loadGoogleFont(family).then(() => setRenderVersion((v) => v + 1));
-    showToast(`Texto creado con ${family}`);
+    showToast(`Capa de texto creada con ${family}`);
   };
 
   const splitAtPlayhead = (explicitClipId?: string) => {
@@ -495,12 +656,9 @@ export default function App() {
       resyncAudioIfPlaying();
       showToast('Audio eliminado');
     } else if (sel.kind === 'text') {
-      commitChange((draft) => ({
-        ...draft,
-        textOverlays: draft.textOverlays.filter((t) => t.id !== sel.id),
-      }));
-      setSelection(null);
-      showToast('Capa de texto eliminada');
+      handleDeleteText(sel.id);
+    } else if (sel.kind === 'image') {
+      handleDeleteImage(sel.id);
     } else if (sel.kind === 'transition') {
       applyTransition('none');
     }
@@ -608,7 +766,9 @@ export default function App() {
         <Sidebar
           activeTab={activeTab()}
           assets={assets()}
+          textOverlays={project().textOverlays}
           customFonts={customFonts()}
+          watermark={project().watermark ?? DEFAULT_WATERMARK}
           hasSelectedVideo={
             selection()?.kind === 'video' || selection()?.kind === 'transition'
           }
@@ -617,9 +777,15 @@ export default function App() {
           onSelectTab={(tab) => setActiveTab(tab)}
           onRequestUpload={handleRequestUpload}
           onAddVideoAsset={addVideoAssetToTimeline}
+          onAddImageOverlayAsset={addImageOverlayAsset}
           onAddAudioAsset={addAudioAssetToTimeline}
           onApplyTransition={applyTransition}
           onAddTextWithFont={addTextWithFont}
+          onSelectTextLayer={(id) => {
+            setSelection({ kind: 'text', id });
+            const target = project().textOverlays.find((t) => t.id === id);
+            if (target) seekTo(clamp(target.start + 0.15, 0, Math.max(0, totalDuration())));
+          }}
           onApplyFontToSelectedText={(family) => {
             const id = selectedTextId();
             if (!id) return;
@@ -633,6 +799,7 @@ export default function App() {
           }}
           onAddCustomFont={handleAddCustomFont}
           onRemoveCustomFont={handleRemoveCustomFont}
+          onUpdateWatermark={handleUpdateWatermark}
           onApplyColorPreset={(grade: ColorGrade) => {
             const sel = selection();
             const targetId =
@@ -656,12 +823,14 @@ export default function App() {
         <PreviewCanvas
           project={project()}
           mediaMap={mediaMap}
+          customFonts={customFonts()}
           playhead={playhead()}
           duration={totalDuration()}
           isPlaying={isPlaying()}
           selectedTextId={selectedTextId()}
           renderVersion={renderVersion()}
           onTogglePlay={togglePlay}
+          onPause={stopPlayback}
           onSeek={seekTo}
           onAspectRatioChange={(ratio: AspectRatioId) =>
             commitChange((draft) => ({ ...draft, aspectRatio: ratio }))
@@ -669,6 +838,7 @@ export default function App() {
           onSelectText={(id) =>
             setSelection(id ? { kind: 'text', id } : null)
           }
+          onSelectImage={(id) => setSelection({ kind: 'image', id })}
           onMoveText={(id, x, y, commit) => {
             if (commit) {
               commitDragEnd();
@@ -692,6 +862,34 @@ export default function App() {
               });
             }
           }}
+          onMoveImage={(id, x, y, commit) => {
+            if (commit) {
+              commitDragEnd();
+              setProject((prev) => {
+                const copy = cloneProject(prev);
+                const img = (copy.imageOverlays ?? []).find((o) => o.id === id);
+                if (img) {
+                  img.x = x;
+                  img.y = y;
+                }
+                return copy;
+              });
+            } else {
+              liveChange((draft) => {
+                const img = (draft.imageOverlays ?? []).find((o) => o.id === id);
+                if (img) {
+                  img.x = x;
+                  img.y = y;
+                }
+                return draft;
+              });
+            }
+          }}
+          onUpdateText={handleUpdateText}
+          onDeleteText={handleDeleteText}
+          onUpdateImage={handleUpdateImage}
+          onDeleteImage={handleDeleteImage}
+          onFontLoaded={() => setRenderVersion((v) => v + 1)}
           onRegisterFullscreenToggle={(fn) => {
             toggleFullscreenFn = fn;
           }}
@@ -774,22 +972,12 @@ export default function App() {
             resyncAudioIfPlaying();
             showToast('Audio eliminado');
           }}
-          onUpdateText={(id, patch, recordHistory = false) => {
-            const fn = recordHistory ? commitChange : liveChange;
-            fn((draft) => {
-              const txt = draft.textOverlays.find((t) => t.id === id);
-              if (txt) Object.assign(txt, patch);
-              return draft;
-            });
-            if (recordHistory) commitDragEnd();
-          }}
-          onDeleteText={(id) => {
-            commitChange((draft) => ({
-              ...draft,
-              textOverlays: draft.textOverlays.filter((t) => t.id !== id),
-            }));
-            setSelection(null);
-          }}
+          onUpdateText={handleUpdateText}
+          onDuplicateText={handleDuplicateText}
+          onDeleteText={handleDeleteText}
+          onUpdateImage={handleUpdateImage}
+          onDuplicateImage={handleDuplicateImage}
+          onDeleteImage={handleDeleteImage}
           onFontLoaded={() => setRenderVersion((v) => v + 1)}
         />
       </div>
@@ -805,6 +993,7 @@ export default function App() {
           setSelection(sel);
           if (sel?.kind === 'transition') setActiveTab('transitions');
           else if (sel?.kind === 'text') setActiveTab('text');
+          else if (sel?.kind === 'image') setActiveTab('overlays');
           else if (sel?.kind === 'audio') setActiveTab('audio');
         }}
         onSplitAtPlayhead={() => splitAtPlayhead()}
@@ -837,6 +1026,21 @@ export default function App() {
             return draft;
           })
         }
+        onTrimImage={(id, edge, deltaSec) =>
+          liveChange((draft) => {
+            const img = (draft.imageOverlays ?? []).find((o) => o.id === id);
+            if (!img) return draft;
+            if (edge === 'left') {
+              const maxDelta = img.duration - MIN_CLIP_DURATION;
+              const applied = clamp(deltaSec, -img.start, maxDelta);
+              img.start = Math.max(0, img.start + applied);
+              img.duration = Math.max(MIN_CLIP_DURATION, img.duration - applied);
+            } else {
+              img.duration = clamp(img.duration + deltaSec, MIN_CLIP_DURATION, 60);
+            }
+            return draft;
+          })
+        }
         onMoveAudio={(clipId, newStart) =>
           liveChange((draft) => {
             const clip = draft.audioClips.find((a) => a.id === clipId);
@@ -851,12 +1055,20 @@ export default function App() {
             return draft;
           })
         }
+        onMoveImage={(id, newStart) =>
+          liveChange((draft) => {
+            const img = (draft.imageOverlays ?? []).find((o) => o.id === id);
+            if (img) img.start = Math.max(0, newStart);
+            return draft;
+          })
+        }
         onReorderVideo={(from, to) =>
           commitChange((draft) => ({
             ...draft,
             videoClips: reorderVideoClip(draft.videoClips, from, to),
           }))
         }
+        onAddTextLayer={() => addTextWithFont('Montserrat')}
         onClearAllAudio={handleClearAllAudio}
         onCommitHistory={commitDragEnd}
       />

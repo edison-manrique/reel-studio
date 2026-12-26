@@ -21,7 +21,7 @@ export type ExportFormatId = 'mp4' | 'webm' | 'mov' | 'gif';
 
 export type ExportEngineId = 'webcodecs' | 'ffmpeg';
 
-export type SidebarTabId = 'media' | 'transitions' | 'audio' | 'text' | 'color';
+export type SidebarTabId = 'media' | 'overlays' | 'transitions' | 'audio' | 'text' | 'color';
 
 export type SynthSceneId =
   | 'aurora-cinema'
@@ -108,6 +108,49 @@ export interface TextOverlay {
   lineHeight: number;
   letterSpacing: number;
   animation: TextAnimation;
+  fadeIn?: number; // seconds at start
+  fadeOut?: number; // seconds at end
+  animDuration?: number; // seconds for movement/pop/typewriter reveal
+  layer?: number; // z-order index (higher draws on top)
+}
+
+export interface ImageOverlay {
+  id: string;
+  assetId: string;
+  name: string;
+  start: number;
+  duration: number;
+  x: number; // 0 to 1
+  y: number; // 0 to 1
+  scale: number; // 0.05 to 1.5 (fraction of canvas width)
+  opacity: number; // 0 to 1
+  rotation: number; // degrees -180..180
+  fadeIn: number; // seconds
+  fadeOut: number; // seconds
+  layer: number; // z-order index
+}
+
+export type WatermarkPosition =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'center'
+  | 'custom';
+
+export interface WatermarkConfig {
+  enabled: boolean;
+  mode: 'text' | 'image';
+  assetId?: string;
+  text: string;
+  position: WatermarkPosition;
+  x: number; // 0 to 1 (for custom)
+  y: number; // 0 to 1 (for custom)
+  scale: number; // 0.05 to 0.5
+  opacity: number; // 0.05 to 1
+  margin: number; // 0 to 0.15 normalized edge margin
+  color: string;
+  fontFamily: string;
 }
 
 export interface EditorProject {
@@ -118,12 +161,15 @@ export interface EditorProject {
   videoClips: VideoClip[];
   audioClips: AudioClip[];
   textOverlays: TextOverlay[];
+  imageOverlays?: ImageOverlay[];
+  watermark?: WatermarkConfig;
 }
 
 export type SelectionTarget =
   | { kind: 'video'; id: string }
   | { kind: 'audio'; id: string }
   | { kind: 'text'; id: string }
+  | { kind: 'image'; id: string }
   | { kind: 'transition'; clipId: string }
   | null;
 
@@ -166,7 +212,22 @@ export interface MediaRuntimeEntry {
   videoEl?: HTMLVideoElement;
   imageEl?: HTMLImageElement;
   audioBuffer?: AudioBuffer;
+  lastFrameCanvas?: HTMLCanvasElement;
 }
+
+export const DEFAULT_WATERMARK: WatermarkConfig = {
+  enabled: false,
+  mode: 'text',
+  text: 'Reel Studio',
+  position: 'bottom-right',
+  x: 0.88,
+  y: 0.9,
+  scale: 0.16,
+  opacity: 0.55,
+  margin: 0.04,
+  color: '#FFFFFF',
+  fontFamily: 'Montserrat',
+};
 
 export interface TimelineFrameState {
   primaryClip: VideoClip | null;

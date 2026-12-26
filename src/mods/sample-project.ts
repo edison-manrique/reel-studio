@@ -1,5 +1,5 @@
 import { recalculateClipStarts } from './timeline.ts';
-import { DEFAULT_COLOR_GRADE, type EditorProject } from './types.ts';
+import { DEFAULT_COLOR_GRADE, DEFAULT_WATERMARK, type EditorProject } from './types.ts';
 
 export function createInitialProject(): EditorProject {
   const clips = recalculateClipStarts([
@@ -92,6 +92,10 @@ export function createInitialProject(): EditorProject {
         lineHeight: 1.15,
         letterSpacing: 0.5,
         animation: 'fade',
+        fadeIn: 0.45,
+        fadeOut: 0.4,
+        animDuration: 0.45,
+        layer: 0,
       },
       {
         id: 'txt_sub',
@@ -113,8 +117,14 @@ export function createInitialProject(): EditorProject {
         lineHeight: 1.2,
         letterSpacing: 2,
         animation: 'slide-up',
+        fadeIn: 0.35,
+        fadeOut: 0.35,
+        animDuration: 0.45,
+        layer: 1,
       },
     ],
+    imageOverlays: [],
+    watermark: { ...DEFAULT_WATERMARK },
   };
 }
 
@@ -131,5 +141,7 @@ export function createBlankProject(
     videoClips: [],
     audioClips: [],
     textOverlays: [],
+    imageOverlays: [],
+    watermark: { ...DEFAULT_WATERMARK },
   };
 }

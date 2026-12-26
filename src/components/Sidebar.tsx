@@ -12,16 +12,21 @@ import { formatTimecode } from '../mods/timeline.ts';
 import {
   COLOR_PRESETS,
   type ColorGrade,
+  DEFAULT_WATERMARK,
   type MediaAsset,
   type SidebarTabId,
+  type TextOverlay,
   TRANSITION_OPTIONS,
   type TransitionType,
+  type WatermarkConfig,
+  type WatermarkPosition,
 } from '../mods/types.ts';
 import styles from '../styles/sidebar.module.css';
 import {
   AudioIcon,
   CloseIcon,
   ColorIcon,
+  LayersIcon,
   MediaIcon,
   PlusIcon,
   TextIcon,
@@ -32,25 +37,31 @@ import {
 export interface SidebarProps {
   activeTab: SidebarTabId;
   assets: MediaAsset[];
+  textOverlays: TextOverlay[];
   customFonts: GoogleFontEntry[];
+  watermark: WatermarkConfig;
   hasSelectedVideo: boolean;
   selectedTransition: TransitionType;
   selectedTextId: string | null;
   onSelectTab: (tab: SidebarTabId) => void;
-  onRequestUpload: (accept: string) => void;
+  onRequestUpload: (accept: string, purpose?: 'media' | 'overlay-image' | 'watermark-image') => void;
   onAddVideoAsset: (assetId: string) => void;
+  onAddImageOverlayAsset: (assetId: string) => void;
   onAddAudioAsset: (assetId: string) => void;
   onApplyTransition: (type: TransitionType) => void;
   onAddTextWithFont: (family: string) => void;
+  onSelectTextLayer: (id: string) => void;
   onApplyFontToSelectedText: (family: string) => void;
   onAddCustomFont: (entry: GoogleFontEntry) => void;
   onRemoveCustomFont: (family: string) => void;
+  onUpdateWatermark: (patch: Partial<WatermarkConfig>) => void;
   onApplyColorPreset: (grade: ColorGrade) => void;
   onFontLoaded: () => void;
 }
 
 const RAIL_ITEMS: ReadonlyArray<{ id: SidebarTabId; label: string }> = [
   { id: 'media', label: 'Medios' },
+  { id: 'overlays', label: 'Capas' },
   { id: 'transitions', label: 'Trans.' },
   { id: 'audio', label: 'Música' },
   { id: 'text', label: 'Texto' },
@@ -59,11 +70,21 @@ const RAIL_ITEMS: ReadonlyArray<{ id: SidebarTabId; label: string }> = [
 
 const PANEL_TITLES: Record<SidebarTabId, string> = {
   media: 'Medios y clips',
+  overlays: 'Imágenes y marca',
   transitions: 'Transiciones',
   audio: 'Música y audio',
   text: 'Texto y Google Fonts',
   color: 'Ajustes de color',
 };
+
+const WM_POSITIONS: ReadonlyArray<{ id: WatermarkPosition; label: string }> = [
+  { id: 'top-left', label: 'Arr. izq' },
+  { id: 'top-right', label: 'Arr. der' },
+  { id: 'center', label: 'Centro' },
+  { id: 'bottom-left', label: 'Ab. izq' },
+  { id: 'bottom-right', label: 'Ab. der' },
+  { id: 'custom', label: 'X / Y' },
+];
 
 const FONT_CATEGORIES: ReadonlyArray<'all' | FontCategory> = [
   'all',
@@ -85,10 +106,13 @@ export function Sidebar(props: SidebarProps) {
     props.assets.filter((a) => a.kind === 'video' || a.kind === 'image' || a.kind === 'synth-video')
   );
 
+  const imageAssets = createMemo(() => props.assets.filter((a) => a.kind === 'image'));
+
   const audioAssets = createMemo(() =>
     props.assets.filter((a) => a.kind === 'audio' || a.kind === 'synth-audio')
   );
 
+  const wm = createMemo(() => props.watermark ?? DEFAULT_WATERMARK);
   const fullCatalog = createMemo(() => mergeFontCatalogs(props.customFonts));
   const filteredFonts = createMemo(() => filterFonts(fontQuery(), fontCat(), fullCatalog()));
 
@@ -163,6 +187,7 @@ export function Sidebar(props: SidebarProps) {
             >
               <Switch>
                 <Match when={item.id === 'media'}><MediaIcon /></Match>
+                <Match when={item.id === 'overlays'}><LayersIcon /></Match>
                 <Match when={item.id === 'transitions'}><TransitionIcon /></Match>
                 <Match when={item.id === 'audio'}><AudioIcon /></Match>
                 <Match when={item.id === 'text'}><TextIcon /></Match>
@@ -226,6 +251,229 @@ export function Sidebar(props: SidebarProps) {
               </div>
               <p class={styles.hintText}>
                 Haz clic en cualquier clip para unirlo al final de la pista principal.
+              </p>
+            </Match>
+
+            <Match when={props.activeTab === 'overlays'}>
+              <button
+                type="button"
+                class={styles.primaryActionBtn}
+                onClick={() => props.onRequestUpload('image/*', 'overlay-image')}
+              >
+                <UploadIcon size={14} />
+                <span>Agregar imagen sobre video</span>
+              </button>
+
+              <Show when={imageAssets().length > 0}>
+                <p class={styles.sectionLabel}>Imágenes importadas</p>
+                <div class={styles.mediaGrid}>
+                  <For each={imageAssets()} keyed={(a) => a.id}>
+                    {(img) => (
+                      <button
+                        type="button"
+                        class={styles.mediaCard}
+                        aria-label={`Superponer ${img().name}`}
+                        onClick={() => props.onAddImageOverlayAsset(img().id)}
+                      >
+                        <div class={styles.mediaThumbWrap}>
+                          <img src={img().thumbnailUrl} alt={img().name} class={styles.mediaThumb} />
+                          <div class={styles.mediaAddOverlay}>+ Capa</div>
+                        </div>
+                        <div class={styles.mediaInfo}>
+                          <span class={styles.mediaName}>{img().name}</span>
+                          <span class={styles.mediaMeta}>Imagen</span>
+                        </div>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+
+              <p class={styles.sectionLabel}>Marca de agua</p>
+              <div class={styles.wmBox}>
+                <div class={styles.wmRow}>
+                  <span class={styles.optionTitle}>Activar marca de agua</span>
+                  <button
+                    type="button"
+                    class={[styles.wmToggle, { [styles.wmToggleActive]: wm().enabled }]}
+                    aria-pressed={wm().enabled ? 'true' : 'false'}
+                    onClick={() => props.onUpdateWatermark({ enabled: !wm().enabled })}
+                  >
+                    {wm().enabled ? 'Activa' : 'Inactiva'}
+                  </button>
+                </div>
+
+                <div class={styles.wmSegRow}>
+                  <button
+                    type="button"
+                    class={[styles.wmPosBtn, { [styles.wmPosBtnActive]: wm().mode === 'text' }]}
+                    onClick={() => props.onUpdateWatermark({ mode: 'text', enabled: true })}
+                  >
+                    Texto
+                  </button>
+                  <button
+                    type="button"
+                    class={[styles.wmPosBtn, { [styles.wmPosBtnActive]: wm().mode === 'image' }]}
+                    onClick={() => props.onUpdateWatermark({ mode: 'image', enabled: true })}
+                  >
+                    Logo / Imagen
+                  </button>
+                </div>
+
+                <Switch>
+                  <Match when={wm().mode === 'text'}>
+                    <input
+                      type="text"
+                      class={styles.searchInput}
+                      aria-label="Texto de marca de agua"
+                      placeholder="Ej: @tucanal"
+                      value={wm().text}
+                      onInput={(e) => props.onUpdateWatermark({ text: e.currentTarget.value })}
+                    />
+                    <div class={styles.wmRow}>
+                      <span class={styles.wmLabelHead}>Color</span>
+                      <input
+                        type="color"
+                        aria-label="Color de marca de agua"
+                        class={styles.wmColor}
+                        value={wm().color}
+                        onInput={(e) => props.onUpdateWatermark({ color: e.currentTarget.value })}
+                      />
+                    </div>
+                    <select
+                      class={styles.wmSelect}
+                      aria-label="Fuente de marca de agua"
+                      value={wm().fontFamily}
+                      onChange={(e) => {
+                        const fam = e.currentTarget.value;
+                        const meta = fullCatalog().find((f) => f.family === fam);
+                        props.onUpdateWatermark({ fontFamily: fam });
+                        void loadGoogleFont(fam, meta?.weights, meta?.customUrl).then(() =>
+                          props.onFontLoaded()
+                        );
+                      }}
+                    >
+                      <For each={fullCatalog()}>
+                        {(f) => <option value={f.family}>{f.family}</option>}
+                      </For>
+                    </select>
+                  </Match>
+                  <Match when={wm().mode === 'image'}>
+                    <button
+                      type="button"
+                      class={styles.uploadBtn}
+                      onClick={() => props.onRequestUpload('image/*', 'watermark-image')}
+                    >
+                      <UploadIcon size={13} />
+                      <span>Subir logo PNG / JPG</span>
+                    </button>
+                    <Show when={imageAssets().length > 0}>
+                      <select
+                        class={styles.wmSelect}
+                        aria-label="Imagen de marca de agua"
+                        value={wm().assetId ?? ''}
+                        onChange={(e) =>
+                          props.onUpdateWatermark({ assetId: e.currentTarget.value, enabled: true })
+                        }
+                      >
+                        <option value="">Selecciona una imagen...</option>
+                        <For each={imageAssets()} keyed={(a) => a.id}>
+                          {(img) => <option value={img().id}>{img().name}</option>}
+                        </For>
+                      </select>
+                    </Show>
+                  </Match>
+                </Switch>
+
+                <div class={styles.field}>
+                  <span class={styles.wmLabelHead}>Posición</span>
+                  <div class={styles.wmPosGrid}>
+                    <For each={WM_POSITIONS}>
+                      {(pos) => (
+                        <button
+                          type="button"
+                          class={[
+                            styles.wmPosBtn,
+                            { [styles.wmPosBtnActive]: wm().position === pos.id },
+                          ]}
+                          onClick={() => props.onUpdateWatermark({ position: pos.id })}
+                        >
+                          {pos.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+
+                <Show when={wm().position === 'custom'}>
+                  <label class={styles.field}>
+                    <div class={styles.wmLabelHead}>
+                      <span>X</span>
+                      <span class={styles.wmVal}>{Math.round(wm().x * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={Math.round(wm().x * 100)}
+                      onInput={(e) =>
+                        props.onUpdateWatermark({ x: Number(e.currentTarget.value) / 100 })
+                      }
+                    />
+                  </label>
+                  <label class={styles.field}>
+                    <div class={styles.wmLabelHead}>
+                      <span>Y</span>
+                      <span class={styles.wmVal}>{Math.round(wm().y * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={Math.round(wm().y * 100)}
+                      onInput={(e) =>
+                        props.onUpdateWatermark({ y: Number(e.currentTarget.value) / 100 })
+                      }
+                    />
+                  </label>
+                </Show>
+
+                <label class={styles.field}>
+                  <div class={styles.wmLabelHead}>
+                    <span>Tamaño</span>
+                    <span class={styles.wmVal}>{Math.round(wm().scale * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.06"
+                    max="0.45"
+                    step="0.01"
+                    value={wm().scale}
+                    onInput={(e) => props.onUpdateWatermark({ scale: Number(e.currentTarget.value) })}
+                  />
+                </label>
+
+                <label class={styles.field}>
+                  <div class={styles.wmLabelHead}>
+                    <span>Opacidad</span>
+                    <span class={styles.wmVal}>{Math.round(wm().opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.05"
+                    max="1"
+                    step="0.05"
+                    value={wm().opacity}
+                    onInput={(e) =>
+                      props.onUpdateWatermark({ opacity: Number(e.currentTarget.value) })
+                    }
+                  />
+                </label>
+              </div>
+              <p class={styles.hintText}>
+                Las imágenes superpuestas y la marca de agua se incluyen automáticamente al exportar.
               </p>
             </Match>
 
@@ -304,6 +552,31 @@ export function Sidebar(props: SidebarProps) {
                 <PlusIcon size={14} />
                 <span>Nueva capa de texto</span>
               </button>
+
+              <Show when={props.textOverlays.length > 0}>
+                <div class={styles.field}>
+                  <p class={styles.sectionLabel}>Capas de texto ({props.textOverlays.length})</p>
+                  <div class={styles.listStack}>
+                    <For each={props.textOverlays} keyed={(t) => t.id}>
+                      {(txt, idx) => (
+                        <button
+                          type="button"
+                          class={[
+                            styles.layerRow,
+                            { [styles.layerRowActive]: props.selectedTextId === txt().id },
+                          ]}
+                          onClick={() => props.onSelectTextLayer(txt().id)}
+                        >
+                          <span class={styles.layerName}>
+                            #{idx() + 1} · {txt().text || 'Sin texto'}
+                          </span>
+                          <span class={styles.layerMeta}>{txt().start.toFixed(1)}s</span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
 
               <div class={styles.field}>
                 <p class={styles.sectionLabel}>Añadir fuente de Google Fonts</p>

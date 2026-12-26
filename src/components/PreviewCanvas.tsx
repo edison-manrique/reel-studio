@@ -1,17 +1,21 @@
-import { createEffect, createMemo, createSignal, For, onSettled } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import {
   computeExportDimensions,
   renderCompositeFrame,
   type TextBoxBounds,
 } from '../mods/compositor.ts';
+import type { GoogleFontEntry } from '../mods/fonts.ts';
 import { clamp, formatTimecode } from '../mods/timeline.ts';
 import {
   ASPECT_RATIO_OPTIONS,
   type AspectRatioId,
   type EditorProject,
+  type ImageOverlay,
   type MediaRuntimeEntry,
+  type TextOverlay,
 } from '../mods/types.ts';
 import styles from '../styles/preview.module.css';
+import { FullscreenOverlayModal } from './FullscreenOverlayModal.tsx';
 import {
   MaximizeIcon,
   MinimizeIcon,
@@ -24,16 +28,25 @@ import {
 export interface PreviewCanvasProps {
   project: EditorProject;
   mediaMap: Map<string, MediaRuntimeEntry>;
+  customFonts: GoogleFontEntry[];
   playhead: number;
   duration: number;
   isPlaying: boolean;
   selectedTextId: string | null;
   renderVersion: number;
   onTogglePlay: () => void;
+  onPause: () => void;
   onSeek: (time: number) => void;
   onAspectRatioChange: (ratio: AspectRatioId) => void;
   onSelectText: (id: string | null) => void;
+  onSelectImage: (id: string) => void;
   onMoveText: (id: string, x: number, y: number, commitHistory: boolean) => void;
+  onMoveImage: (id: string, x: number, y: number, commitHistory: boolean) => void;
+  onUpdateText: (id: string, patch: Partial<TextOverlay>, recordHistory?: boolean) => void;
+  onDeleteText: (id: string) => void;
+  onUpdateImage: (id: string, patch: Partial<ImageOverlay>, recordHistory?: boolean) => void;
+  onDeleteImage: (id: string) => void;
+  onFontLoaded: () => void;
   onRegisterFullscreenToggle?: (fn: () => void) => void;
 }
 
@@ -43,6 +56,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
   let lastBoxes: TextBoxBounds[] = [];
   let dragState: {
     id: string;
+    kind: 'text' | 'image';
     startClientX: number;
     startClientY: number;
     origX: number;
@@ -51,13 +65,29 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 
   const [isDragging, setIsDragging] = createSignal(false);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
+  const [fsEditTarget, setFsEditTarget] = createSignal<{ kind: 'text' | 'image'; id: string } | null>(
+    null
+  );
 
   const dims = createMemo(() => computeExportDimensions(props.project.aspectRatio, '720p'));
+
+  const editingText = createMemo(() => {
+    const t = fsEditTarget();
+    if (!t || t.kind !== 'text') return null;
+    return props.project.textOverlays.find((o) => o.id === t.id) ?? null;
+  });
+
+  const editingImage = createMemo(() => {
+    const t = fsEditTarget();
+    if (!t || t.kind !== 'image') return null;
+    return (props.project.imageOverlays ?? []).find((o) => o.id === t.id) ?? null;
+  });
 
   const drawFrame = (state: {
     project: EditorProject;
     playhead: number;
     selectedTextId: string | null;
+    customFonts: GoogleFontEntry[];
     width: number;
     height: number;
   }) => {
@@ -76,7 +106,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
       state.playhead,
       state.width,
       state.height,
-      { selectedTextId: state.selectedTextId }
+      { selectedTextId: state.selectedTextId, customFonts: state.customFonts }
     );
   };
 
@@ -85,6 +115,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
       project: props.project,
       playhead: props.playhead,
       selectedTextId: props.selectedTextId,
+      customFonts: props.customFonts,
       version: props.renderVersion,
       width: dims().width,
       height: dims().height,
@@ -98,6 +129,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     if (!stageRef) return;
     try {
       if (document.fullscreenElement) {
+        setFsEditTarget(null);
         await document.exitFullscreen();
       } else {
         await stageRef.requestFullscreen();
@@ -110,7 +142,9 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
   onSettled(() => {
     props.onRegisterFullscreenToggle?.(() => void toggleFullscreen());
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === stageRef));
+      const active = Boolean(document.fullscreenElement && document.fullscreenElement === stageRef);
+      setIsFullscreen(active);
+      if (!active) setFsEditTarget(null);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => {
@@ -130,26 +164,50 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     };
   };
 
-  const handlePointerDown = (e: PointerEvent) => {
-    const pt = clientToCanvas(e.clientX, e.clientY);
+  const hitTestOverlay = (clientX: number, clientY: number): TextBoxBounds | null => {
+    const pt = clientToCanvas(clientX, clientY);
     for (let i = lastBoxes.length - 1; i >= 0; i--) {
       const box = lastBoxes[i];
       if (pt.x >= box.x && pt.x <= box.x + box.w && pt.y >= box.y && pt.y <= box.y + box.h) {
-        const overlay = props.project.textOverlays.find((t) => t.id === box.id);
-        if (!overlay) continue;
-        props.onSelectText(box.id);
-        dragState = {
-          id: box.id,
-          startClientX: e.clientX,
-          startClientY: e.clientY,
-          origX: overlay.x,
-          origY: overlay.y,
-        };
-        setIsDragging(true);
-        (e.currentTarget as HTMLCanvasElement).setPointerCapture(e.pointerId);
-        return;
+        return box;
       }
     }
+    return null;
+  };
+
+  const handlePointerDown = (e: PointerEvent) => {
+    const hit = hitTestOverlay(e.clientX, e.clientY);
+    if (!hit) return;
+
+    const kind = hit.kind ?? 'text';
+    if (kind === 'text') {
+      const overlay = props.project.textOverlays.find((t) => t.id === hit.id);
+      if (!overlay) return;
+      props.onSelectText(hit.id);
+      dragState = {
+        id: hit.id,
+        kind: 'text',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: overlay.x,
+        origY: overlay.y,
+      };
+    } else {
+      const overlay = (props.project.imageOverlays ?? []).find((t) => t.id === hit.id);
+      if (!overlay) return;
+      props.onSelectImage(hit.id);
+      dragState = {
+        id: hit.id,
+        kind: 'image',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: overlay.x,
+        origY: overlay.y,
+      };
+    }
+
+    setIsDragging(true);
+    (e.currentTarget as HTMLCanvasElement).setPointerCapture(e.pointerId);
   };
 
   const handlePointerMove = (e: PointerEvent) => {
@@ -157,22 +215,41 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     const rect = canvasRef.getBoundingClientRect();
     const dx = (e.clientX - dragState.startClientX) / Math.max(1, rect.width);
     const dy = (e.clientY - dragState.startClientY) / Math.max(1, rect.height);
-    props.onMoveText(
-      dragState.id,
-      clamp(dragState.origX + dx, 0.05, 0.95),
-      clamp(dragState.origY + dy, 0.05, 0.95),
-      false
-    );
+    const nx = clamp(dragState.origX + dx, 0.03, 0.97);
+    const ny = clamp(dragState.origY + dy, 0.03, 0.97);
+    if (dragState.kind === 'text') {
+      props.onMoveText(dragState.id, nx, ny, false);
+    } else {
+      props.onMoveImage(dragState.id, nx, ny, false);
+    }
   };
 
   const handlePointerUp = () => {
     if (!dragState) return;
-    const overlay = props.project.textOverlays.find((t) => t.id === dragState!.id);
-    if (overlay) {
-      props.onMoveText(overlay.id, overlay.x, overlay.y, true);
+    if (dragState.kind === 'text') {
+      const overlay = props.project.textOverlays.find((t) => t.id === dragState!.id);
+      if (overlay) props.onMoveText(overlay.id, overlay.x, overlay.y, true);
+    } else {
+      const overlay = (props.project.imageOverlays ?? []).find((t) => t.id === dragState!.id);
+      if (overlay) props.onMoveImage(overlay.id, overlay.x, overlay.y, true);
     }
     dragState = null;
     setIsDragging(false);
+  };
+
+  const handleCanvasDblClick = (e: MouseEvent) => {
+    const hit = hitTestOverlay(e.clientX, e.clientY);
+    if (hit) {
+      const kind = hit.kind ?? 'text';
+      if (kind === 'text') props.onSelectText(hit.id);
+      else props.onSelectImage(hit.id);
+      if (isFullscreen()) {
+        props.onPause();
+        setFsEditTarget({ kind, id: hit.id });
+      }
+      return;
+    }
+    void toggleFullscreen();
   };
 
   return (
@@ -197,72 +274,105 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            onDblClick={() => void toggleFullscreen()}
+            onDblClick={handleCanvasDblClick}
           />
         </div>
+
+        <Show when={isFullscreen() && (editingText() || editingImage())}>
+          <FullscreenOverlayModal
+            textOverlay={editingText()}
+            imageOverlay={editingImage()}
+            customFonts={props.customFonts}
+            duration={props.duration}
+            onUpdateText={props.onUpdateText}
+            onDeleteText={props.onDeleteText}
+            onUpdateImage={props.onUpdateImage}
+            onDeleteImage={props.onDeleteImage}
+            onFontLoaded={props.onFontLoaded}
+            onClose={() => setFsEditTarget(null)}
+          />
+        </Show>
       </div>
 
-      <div class={styles.transport}>
-        <div class={styles.timeReadout} aria-live="off">
-          <span data-testid="timecode-current">
-            {formatTimecode(props.playhead, true, props.project.fps)}
-          </span>
-          <span class={styles.timeTotal}>/</span>
-          <span class={styles.timeTotal}>
-            {formatTimecode(props.duration, true, props.project.fps)}
-          </span>
-        </div>
+      <div class={styles.transportWrap}>
+        <Show when={isFullscreen() || props.duration > 0}>
+          <div class={styles.seekBarRow}>
+            <input
+              type="range"
+              aria-label="Posición de reproducción del video"
+              data-testid="preview-seek-slider"
+              class={styles.seekSlider}
+              min="0"
+              max={Math.max(0.1, props.duration)}
+              step="0.02"
+              value={Math.min(props.playhead, Math.max(0.1, props.duration))}
+              onInput={(e) => props.onSeek(Number(e.currentTarget.value))}
+            />
+          </div>
+        </Show>
 
-        <div class={styles.transportControls}>
-          <button
-            type="button"
-            class={styles.transportBtn}
-            aria-label="Ir al inicio"
-            title="Inicio"
-            onClick={() => props.onSeek(0)}
-          >
-            <SkipBackIcon />
-          </button>
-          <button
-            type="button"
-            class={styles.playBtn}
-            aria-label={props.isPlaying ? 'Pausar reproducción' : 'Reproducir video'}
-            title="Reproducir / Pausar (Espacio)"
-            onClick={() => props.onTogglePlay()}
-          >
-            {props.isPlaying ? <PauseIcon size={15} /> : <PlayIcon size={15} />}
-          </button>
-          <button
-            type="button"
-            class={styles.transportBtn}
-            aria-label="Ir al final"
-            title="Final"
-            onClick={() => props.onSeek(props.duration)}
-          >
-            <SkipForwardIcon />
-          </button>
-        </div>
+        <div class={styles.transport}>
+          <div class={styles.timeReadout} aria-live="off">
+            <span data-testid="timecode-current">
+              {formatTimecode(props.playhead, true, props.project.fps)}
+            </span>
+            <span class={styles.timeTotal}>/</span>
+            <span class={styles.timeTotal}>
+              {formatTimecode(props.duration, true, props.project.fps)}
+            </span>
+          </div>
 
-        <div class={styles.aspectGroup}>
-          <select
-            aria-label="Relación de aspecto"
-            class={styles.aspectSelect}
-            value={props.project.aspectRatio}
-            onChange={(e) => props.onAspectRatioChange(e.currentTarget.value as AspectRatioId)}
-          >
-            <For each={ASPECT_RATIO_OPTIONS}>
-              {(opt) => <option value={opt.id}>{opt.id}</option>}
-            </For>
-          </select>
-          <button
-            type="button"
-            class={styles.fullscreenBtn}
-            aria-label={isFullscreen() ? 'Salir de pantalla completa' : 'Ver en pantalla completa'}
-            title={isFullscreen() ? 'Salir de pantalla completa (F)' : 'Pantalla completa (F)'}
-            onClick={() => void toggleFullscreen()}
-          >
-            {isFullscreen() ? <MinimizeIcon size={14} /> : <MaximizeIcon size={14} />}
-          </button>
+          <div class={styles.transportControls}>
+            <button
+              type="button"
+              class={styles.transportBtn}
+              aria-label="Ir al inicio"
+              title="Inicio"
+              onClick={() => props.onSeek(0)}
+            >
+              <SkipBackIcon />
+            </button>
+            <button
+              type="button"
+              class={styles.playBtn}
+              aria-label={props.isPlaying ? 'Pausar reproducción' : 'Reproducir video'}
+              title="Reproducir / Pausar (Espacio)"
+              onClick={() => props.onTogglePlay()}
+            >
+              {props.isPlaying ? <PauseIcon size={15} /> : <PlayIcon size={15} />}
+            </button>
+            <button
+              type="button"
+              class={styles.transportBtn}
+              aria-label="Ir al final"
+              title="Final"
+              onClick={() => props.onSeek(props.duration)}
+            >
+              <SkipForwardIcon />
+            </button>
+          </div>
+
+          <div class={styles.aspectGroup}>
+            <select
+              aria-label="Relación de aspecto"
+              class={styles.aspectSelect}
+              value={props.project.aspectRatio}
+              onChange={(e) => props.onAspectRatioChange(e.currentTarget.value as AspectRatioId)}
+            >
+              <For each={ASPECT_RATIO_OPTIONS}>
+                {(opt) => <option value={opt.id}>{opt.id}</option>}
+              </For>
+            </select>
+            <button
+              type="button"
+              class={styles.fullscreenBtn}
+              aria-label={isFullscreen() ? 'Salir de pantalla completa' : 'Ver en pantalla completa'}
+              title={isFullscreen() ? 'Salir de pantalla completa (F)' : 'Pantalla completa (F)'}
+              onClick={() => void toggleFullscreen()}
+            >
+              {isFullscreen() ? <MinimizeIcon size={14} /> : <MaximizeIcon size={14} />}
+            </button>
+          </div>
         </div>
       </div>
     </main>

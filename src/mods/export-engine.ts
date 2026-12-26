@@ -322,7 +322,15 @@ export async function exportWithWebCodecs(
   onProgress: (p: ExportProgress) => void,
   signal: AbortSignal
 ): Promise<Blob> {
-  const duration = Math.max(0.5, getTotalDuration(project.videoClips, project.audioClips, project.textOverlays));
+  const duration = Math.max(
+    0.5,
+    getTotalDuration(
+      project.videoClips,
+      project.audioClips,
+      project.textOverlays,
+      project.imageOverlays ?? []
+    )
+  );
   const { width, height } = computeExportDimensions(project.aspectRatio, settings.resolution);
   const fps = settings.fps;
   const totalFrames = Math.max(1, Math.ceil(duration * fps));
@@ -561,7 +569,15 @@ export async function exportWithFfmpegWasm(
   onLog: (msg: string) => void,
   signal: AbortSignal
 ): Promise<Blob> {
-  const duration = Math.max(0.5, getTotalDuration(project.videoClips, project.audioClips, project.textOverlays));
+  const duration = Math.max(
+    0.5,
+    getTotalDuration(
+      project.videoClips,
+      project.audioClips,
+      project.textOverlays,
+      project.imageOverlays ?? []
+    )
+  );
   const { width, height } = computeExportDimensions(project.aspectRatio, settings.resolution);
   const fps = settings.format === 'gif' ? Math.min(15, settings.fps) : settings.fps;
   const totalFrames = Math.max(1, Math.ceil(duration * fps));
