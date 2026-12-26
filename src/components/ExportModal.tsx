@@ -1,12 +1,14 @@
 import { createMemo, createSignal, onSettled, Show } from 'solid-js';
 import { computeExportDimensions } from '../mods/compositor.ts';
 import {
+  computeFfmpegEffectiveDimensions,
   estimateFileSizeMB,
   exportWithFfmpegWasm,
   exportWithWebCodecs,
   probeEncoderCapabilities,
   triggerDownload,
 } from '../mods/export-engine.ts';
+import type { GoogleFontEntry } from '../mods/fonts.ts';
 import { formatTimecode } from '../mods/timeline.ts';
 import type {
   EditorProject,
@@ -23,6 +25,7 @@ import styles from '../styles/export.module.css';
 export interface ExportModalProps {
   project: EditorProject;
   mediaMap: Map<string, MediaRuntimeEntry>;
+  customFonts?: GoogleFontEntry[];
   duration: number;
   onBusyChange?: (busy: boolean) => void;
   onClose: () => void;
@@ -86,6 +89,13 @@ export function ExportModalContent(props: ExportModalProps) {
     engine() === 'webcodecs' ? 'mp4' : format()
   );
 
+  const effectiveDims = createMemo(() => {
+    const raw = targetDims();
+    if (engine() !== 'ffmpeg') return { ...raw, scaled: false };
+    const effFps = format() === 'gif' ? Math.min(15, fps()) : fps();
+    return computeFfmpegEffectiveDimensions(raw.width, raw.height, format(), effFps, props.duration);
+  });
+
   const handleResolutionChange = (res: ExportResolutionId) => {
     setResolution(res);
     setBitrate(DEFAULT_BITRATE[res]);
@@ -122,7 +132,8 @@ export function ExportModalContent(props: ExportModalProps) {
           props.mediaMap,
           settings,
           (p) => setProgress(p),
-          abortCtrl.signal
+          abortCtrl.signal,
+          props.customFonts ?? []
         );
       } else {
         blob = await exportWithFfmpegWasm(
@@ -131,7 +142,8 @@ export function ExportModalContent(props: ExportModalProps) {
           settings,
           (p) => setProgress(p),
           (line) => setLogs((prev) => [...prev.slice(-24), line]),
-          abortCtrl.signal
+          abortCtrl.signal,
+          props.customFonts ?? []
         );
       }
 
@@ -310,7 +322,10 @@ export function ExportModalContent(props: ExportModalProps) {
 
           <div class={styles.summaryStrip}>
             <span>
-              Salida: <span class={styles.summaryVal}>{targetDims().width}×{targetDims().height}</span>
+              Salida:{' '}
+              <span class={styles.summaryVal}>
+                {effectiveDims().width}×{effectiveDims().height}
+              </span>
             </span>
             <span>
               Duración: <span class={styles.summaryVal}>{formatTimecode(props.duration)}</span>
@@ -319,6 +334,14 @@ export function ExportModalContent(props: ExportModalProps) {
               Peso aprox.: <span class={styles.summaryVal}>~{estSize()} MB</span>
             </span>
           </div>
+
+          <Show when={engine() === 'ffmpeg'}>
+            <div class={styles.hintBox}>
+              {effectiveDims().scaled
+                ? `FFmpeg.wasm optimizará la salida de ${targetDims().width}×${targetDims().height} a ${effectiveDims().width}×${effectiveDims().height} para evitar falta de memoria y acelerar la codificación. Para 1080p/4K MP4 ultrarrápido usa WebCodecs GPU.`
+                : 'FFmpeg.wasm procesa en CPU con ajuste rápido para evitar bloqueos. Para exportar MP4 en alta resolución a máxima velocidad usa WebCodecs GPU.'}
+            </div>
+          </Show>
 
           <Show when={progress()}>
             {(p) => (

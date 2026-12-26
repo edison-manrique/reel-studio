@@ -253,6 +253,16 @@
   word-break: break-all;
 }
 
+.hintBox {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(232, 111, 58, 0.08);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
 .errorBox {
   padding: 10px 12px;
   border-radius: var(--radius-sm);

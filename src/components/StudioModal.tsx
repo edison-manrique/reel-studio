@@ -660,7 +660,7 @@ export function StudioModal(props: StudioModalProps) {
                             <input
                               type="range"
                               min="0.4"
-                              max="30"
+                              max={Math.max(60, Math.ceil(txt().duration))}
                               step="0.1"
                               value={txt().duration}
                               onInput={(e) =>
@@ -941,7 +941,7 @@ export function StudioModal(props: StudioModalProps) {
                             <input
                               type="range"
                               min="0.4"
-                              max="30"
+                              max={Math.max(60, Math.ceil(img().duration))}
                               step="0.1"
                               value={img().duration}
                               onInput={(e) =>
@@ -1616,6 +1616,7 @@ export function StudioModal(props: StudioModalProps) {
               <ExportModalContent
                 project={props.project}
                 mediaMap={props.mediaMap}
+                customFonts={props.customFonts}
                 duration={props.duration}
                 onBusyChange={setExportBusy}
                 onClose={props.onClose}

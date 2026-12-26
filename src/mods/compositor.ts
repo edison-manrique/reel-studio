@@ -138,7 +138,8 @@ function drawClipContent(
   sourceTime: number,
   mediaMap: Map<string, MediaRuntimeEntry>,
   width: number,
-  height: number
+  height: number,
+  skipSnapshot = false
 ): void {
   const entry = mediaMap.get(clip.assetId);
   ctx.save();
@@ -152,7 +153,7 @@ function drawClipContent(
     if (canDrawLive) {
       const rect = computeCoverRect(v.videoWidth, v.videoHeight, width, height);
       ctx.drawImage(v, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
-      snapshotVideoFrame(entry, v);
+      if (!skipSnapshot) snapshotVideoFrame(entry, v);
     } else if (entry.lastFrameCanvas && entry.lastFrameCanvas.width > 0) {
       const c = entry.lastFrameCanvas;
       const rect = computeCoverRect(c.width, c.height, width, height);
@@ -499,6 +500,39 @@ export interface RenderFrameOptions {
   selectedTextId?: string | null;
   pool?: ScratchCanvasPool;
   customFonts?: ReadonlyArray<GoogleFontEntry>;
+  skipSnapshot?: boolean;
+}
+
+function drawOverlaysAndWatermark(
+  ctx: CanvasRenderingContext2D,
+  project: EditorProject,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  time: number,
+  width: number,
+  height: number,
+  customFonts: ReadonlyArray<GoogleFontEntry>
+): TextBoxBounds[] {
+  const boundsList: TextBoxBounds[] = [];
+
+  // Image overlays sorted by layer (below texts so titles stay readable)
+  const imageOverlays = [...(project.imageOverlays ?? [])].sort(
+    (a, b) => (a.layer ?? 0) - (b.layer ?? 0)
+  );
+  for (const imgOv of imageOverlays) {
+    const bounds = drawImageOverlay(ctx, imgOv, mediaMap, time, width, height);
+    if (bounds) boundsList.push(bounds);
+  }
+
+  // Multiple text layers sorted by layer z-order (no dashed orange border!)
+  const textOverlays = [...project.textOverlays].sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0));
+  for (const overlay of textOverlays) {
+    const bounds = drawTextOverlay(ctx, overlay, time, width, height, customFonts);
+    if (bounds) boundsList.push(bounds);
+  }
+
+  // Watermark drawn on top in both live preview & export
+  drawWatermark(ctx, project.watermark, mediaMap, width, height, customFonts);
+  return boundsList;
 }
 
 export function renderCompositeFrame(
@@ -515,6 +549,7 @@ export function renderCompositeFrame(
   ctx.fillRect(0, 0, width, height);
 
   const frameState = resolveVideoFrameState(project.videoClips, time);
+  const skipSnapshot = Boolean(options.skipSnapshot);
 
   if (frameState.primaryClip && frameState.secondaryClip) {
     const pool = options.pool ?? sharedScratchPool;
@@ -523,37 +558,101 @@ export function renderCompositeFrame(
     const ctx1 = c1.getContext('2d');
     const ctx2 = c2.getContext('2d');
     if (ctx1 && ctx2) {
-      drawClipContent(ctx1, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height);
-      drawClipContent(ctx2, frameState.secondaryClip, frameState.secondarySourceTime, mediaMap, width, height);
+      drawClipContent(ctx1, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height, skipSnapshot);
+      drawClipContent(ctx2, frameState.secondaryClip, frameState.secondarySourceTime, mediaMap, width, height, skipSnapshot);
       drawTransition(ctx, c1, c2, frameState.transitionType, frameState.transitionProgress, width, height);
     }
   } else if (frameState.primaryClip) {
-    drawClipContent(ctx, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height);
+    drawClipContent(ctx, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height, skipSnapshot);
   }
 
-  const boundsList: TextBoxBounds[] = [];
-
-  // Image overlays sorted by layer (below texts so titles stay readable)
-  const imageOverlays = [...(project.imageOverlays ?? [])].sort(
-    (a, b) => (a.layer ?? 0) - (b.layer ?? 0)
+  const boundsList = drawOverlaysAndWatermark(
+    ctx,
+    project,
+    mediaMap,
+    time,
+    width,
+    height,
+    options.customFonts ?? []
   );
-  for (const imgOv of imageOverlays) {
-    const bounds = drawImageOverlay(ctx, imgOv, mediaMap, time, width, height);
-    if (bounds) boundsList.push(bounds);
-  }
-
-  // Multiple text layers sorted by layer z-order (no dashed orange border!)
-  const textOverlays = [...project.textOverlays].sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0));
-  for (const overlay of textOverlays) {
-    const bounds = drawTextOverlay(ctx, overlay, time, width, height, options.customFonts ?? []);
-    if (bounds) boundsList.push(bounds);
-  }
-
-  // Watermark drawn on top in both live preview & export
-  drawWatermark(ctx, project.watermark, mediaMap, width, height, options.customFonts ?? []);
 
   ctx.restore();
   return boundsList;
+}
+
+/**
+ * Pauses all live HTMLVideoElement sources before deterministic frame-by-frame export.
+ */
+export function pauseVideoElementsForExport(mediaMap: Map<string, MediaRuntimeEntry>): void {
+  for (const entry of mediaMap.values()) {
+    if (entry.videoEl && !entry.videoEl.paused) {
+      try {
+        entry.videoEl.pause();
+      } catch {
+        // Ignore pause errors on unready elements
+      }
+    }
+  }
+}
+
+async function seekSingleVideoElement(video: HTMLVideoElement, sourceTime: number): Promise<void> {
+  if (!video.paused) {
+    try {
+      video.pause();
+    } catch {
+      // Ignore pause errors
+    }
+  }
+
+  if (video.readyState < 1) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 1500);
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      video.addEventListener('loadedmetadata', onReady, { once: true });
+      video.addEventListener('loadeddata', onReady, { once: true });
+    });
+  }
+
+  const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.001) : sourceTime;
+  const target = Math.max(0, Math.min(maxDur, sourceTime));
+  if (!video.seeking && Math.abs(video.currentTime - target) < 0.015 && video.readyState >= 2) {
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('canplay', onCanPlay);
+      video.removeEventListener('error', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 1500);
+    const onCanPlay = () => {
+      if (!video.seeking && video.readyState >= 2) finish();
+    };
+    const onSeeked = () => {
+      if (video.readyState >= 2) {
+        finish();
+      } else {
+        video.addEventListener('canplay', onCanPlay, { once: true });
+      }
+    };
+
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.addEventListener('error', finish, { once: true });
+    try {
+      video.currentTime = target;
+    } catch {
+      finish();
+    }
+  });
 }
 
 /**
@@ -569,33 +668,79 @@ export async function seekVideoElementsForTime(
   if (frameState.primaryClip) {
     targets.push({ clip: frameState.primaryClip, sourceTime: frameState.primarySourceTime });
   }
-  if (frameState.secondaryClip) {
+  if (
+    frameState.secondaryClip &&
+    frameState.secondaryClip.assetId !== frameState.primaryClip?.assetId
+  ) {
     targets.push({ clip: frameState.secondaryClip, sourceTime: frameState.secondarySourceTime });
   }
 
   await Promise.all(
     targets.map(async ({ clip, sourceTime }) => {
-      const entry = mediaMap.get(clip.assetId);
-      const video = entry?.videoEl;
+      const video = mediaMap.get(clip.assetId)?.videoEl;
       if (!video) return;
-      const target = Math.max(0, Math.min(video.duration || sourceTime, sourceTime));
-      if (Math.abs(video.currentTime - target) < 0.015 && video.readyState >= 2) {
-        return;
-      }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 450);
-        const onSeeked = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        video.addEventListener('seeked', onSeeked, { once: true });
-        try {
-          video.currentTime = target;
-        } catch {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
+      await seekSingleVideoElement(video, sourceTime);
     })
   );
+}
+
+/**
+ * Deterministic export renderer that avoids concurrent seeking when two overlapping
+ * transition clips share the same underlying HTMLVideoElement (e.g. split clips).
+ */
+export async function renderCompositeFrameForExport(
+  ctx: CanvasRenderingContext2D,
+  project: EditorProject,
+  mediaMap: Map<string, MediaRuntimeEntry>,
+  time: number,
+  width: number,
+  height: number,
+  options: RenderFrameOptions = {}
+): Promise<TextBoxBounds[]> {
+  const frameState = resolveVideoFrameState(project.videoClips, time);
+  const skipSnapshot = options.skipSnapshot ?? true;
+  const customFonts = options.customFonts ?? [];
+
+  ctx.save();
+  ctx.fillStyle = project.backgroundColor || '#0c0d0f';
+  ctx.fillRect(0, 0, width, height);
+
+  if (frameState.primaryClip && frameState.secondaryClip) {
+    const pool = options.pool ?? sharedScratchPool;
+    const c1 = pool.get('primary', width, height);
+    const c2 = pool.get('secondary', width, height);
+    const ctx1 = c1.getContext('2d');
+    const ctx2 = c2.getContext('2d');
+
+    if (ctx1 && ctx2) {
+      const v1 = mediaMap.get(frameState.primaryClip.assetId)?.videoEl;
+      const v2 = mediaMap.get(frameState.secondaryClip.assetId)?.videoEl;
+      const shareSameVideo = Boolean(v1 && v2 && v1 === v2);
+
+      if (shareSameVideo && v1) {
+        await seekSingleVideoElement(v1, frameState.primarySourceTime);
+        drawClipContent(ctx1, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height, skipSnapshot);
+        await seekSingleVideoElement(v1, frameState.secondarySourceTime);
+        drawClipContent(ctx2, frameState.secondaryClip, frameState.secondarySourceTime, mediaMap, width, height, skipSnapshot);
+      } else {
+        await Promise.all([
+          v1 ? seekSingleVideoElement(v1, frameState.primarySourceTime) : Promise.resolve(),
+          v2 ? seekSingleVideoElement(v2, frameState.secondarySourceTime) : Promise.resolve(),
+        ]);
+        drawClipContent(ctx1, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height, skipSnapshot);
+        drawClipContent(ctx2, frameState.secondaryClip, frameState.secondarySourceTime, mediaMap, width, height, skipSnapshot);
+      }
+      drawTransition(ctx, c1, c2, frameState.transitionType, frameState.transitionProgress, width, height);
+    }
+  } else if (frameState.primaryClip) {
+    const v1 = mediaMap.get(frameState.primaryClip.assetId)?.videoEl;
+    if (v1) {
+      await seekSingleVideoElement(v1, frameState.primarySourceTime);
+    }
+    drawClipContent(ctx, frameState.primaryClip, frameState.primarySourceTime, mediaMap, width, height, skipSnapshot);
+  }
+
+  const boundsList = drawOverlaysAndWatermark(ctx, project, mediaMap, time, width, height, customFonts);
+  ctx.restore();
+  return boundsList;
 }

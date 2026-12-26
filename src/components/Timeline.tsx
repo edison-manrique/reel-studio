@@ -103,6 +103,7 @@ export function Timeline(props: TimelineProps) {
     onEnd?: () => void
   ) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     e.stopPropagation();
     if (dragCleanup) dragCleanup();
     const startX = e.clientX;
@@ -426,6 +427,12 @@ export function Timeline(props: TimelineProps) {
                       >
                         <div
                           class={[styles.trimHandle, styles.trimLeft]}
+                          data-trim-handle="true"
+                          draggable="false"
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onPointerDown={(e) =>
                             startDrag(
                               e,
@@ -441,6 +448,12 @@ export function Timeline(props: TimelineProps) {
                         </div>
                         <div
                           class={[styles.trimHandle, styles.trimRight]}
+                          data-trim-handle="true"
+                          draggable="false"
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onPointerDown={(e) =>
                             startDrag(
                               e,
@@ -507,6 +520,10 @@ export function Timeline(props: TimelineProps) {
                           }
                         }}
                         onDragStart={(e) => {
+                          if ((e.target as HTMLElement | null)?.closest?.('[data-trim-handle="true"]')) {
+                            e.preventDefault();
+                            return;
+                          }
                           e.dataTransfer?.setData('text/plain', String(index()));
                         }}
                         onDragOver={(e) => e.preventDefault()}
@@ -529,6 +546,12 @@ export function Timeline(props: TimelineProps) {
                         <div class={styles.clipScrim} />
                         <div
                           class={[styles.trimHandle, styles.trimLeft]}
+                          data-trim-handle="true"
+                          draggable="false"
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onPointerDown={(e) =>
                             startDrag(
                               e,
@@ -552,6 +575,12 @@ export function Timeline(props: TimelineProps) {
                         </div>
                         <div
                           class={[styles.trimHandle, styles.trimRight]}
+                          data-trim-handle="true"
+                          draggable="false"
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onPointerDown={(e) =>
                             startDrag(
                               e,

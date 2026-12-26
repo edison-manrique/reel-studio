@@ -280,3 +280,16 @@ test('clampVideoTrimRange respects source bounds and speed-adjusted minimum dura
   assert.equal(negStart.trimStart, 0);
 });
 
+test('image clips with 60s extendable sourceDuration can grow past default 5s via right handle', () => {
+  const imageClip: VideoClip = {
+    ...makeClip('img_1', 60),
+    trimStart: 0,
+    trimEnd: 5,
+  };
+  const extended = trimVideoClip([imageClip], 'img_1', 'right', 3.5);
+  assert.equal(extended[0].trimEnd, 8.5);
+  assert.equal(getVideoClipDuration(extended[0]), 8.5);
+
+  const clamped = clampVideoTrimRange('end', 120, 0, 8.5, 60, 1);
+  assert.equal(clamped.trimEnd, 60);
+});

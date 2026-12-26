@@ -3,10 +3,11 @@ import { toBlobURL } from '@ffmpeg/util';
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import {
   computeExportDimensions,
-  renderCompositeFrame,
+  pauseVideoElementsForExport,
+  renderCompositeFrameForExport,
   ScratchCanvasPool,
-  seekVideoElementsForTime,
 } from './compositor.ts';
+import type { GoogleFontEntry } from './fonts.ts';
 import { getAudioGainAtTime, getTotalDuration } from './timeline.ts';
 import type {
   EditorProject,
@@ -15,6 +16,83 @@ import type {
   ExportSettings,
   MediaRuntimeEntry,
 } from './types.ts';
+
+function ensureEvenDown(n: number): number {
+  const floored = Math.floor(n);
+  return floored % 2 === 0 ? Math.max(2, floored) : Math.max(2, floored - 1);
+}
+
+/**
+ * Adaptive JPEG frame quality for FFmpeg.wasm MEMFS. Cuts temporary frame size 3-4x
+ * compared to hardcoded 0.92 while remaining sharp at higher target bitrates.
+ */
+export function computeFfmpegJpegQuality(
+  videoBitrateMbps: number,
+  width: number,
+  height: number
+): number {
+  const pixels = width * height;
+  if (videoBitrateMbps <= 6) {
+    return pixels >= 1920 * 1080 ? 0.62 : 0.68;
+  }
+  if (videoBitrateMbps <= 14) {
+    return pixels >= 1920 * 1080 ? 0.68 : 0.75;
+  }
+  return pixels >= 2560 * 1440 ? 0.76 : 0.82;
+}
+
+/**
+ * Keeps single-threaded FFmpeg.wasm inside a safe pixel-frame budget to prevent
+ * `RuntimeError: memory access out of bounds` and multi-minute encodes on WebM/GIF/4K.
+ */
+export function computeFfmpegEffectiveDimensions(
+  width: number,
+  height: number,
+  format: ExportSettings['format'],
+  fps: number,
+  durationSec: number
+): { width: number; height: number; scaled: boolean } {
+  const safeW = ensureEvenDown(width);
+  const safeH = ensureEvenDown(height);
+  const safeFrames = Math.max(1, Math.ceil(Math.max(0.5, durationSec) * Math.max(1, fps)));
+  let scale = 1;
+
+  if (format === 'gif') {
+    const longSide = Math.max(safeW, safeH);
+    if (longSide > 640) {
+      scale = Math.min(scale, 640 / longSide);
+    }
+  } else {
+    const pixelFrameBudget = format === 'webm' ? 300_000_000 : 720_000_000;
+    const totalPixelFrames = safeW * safeH * safeFrames;
+    if (totalPixelFrames > pixelFrameBudget) {
+      scale = Math.min(scale, Math.sqrt(pixelFrameBudget / totalPixelFrames));
+    }
+    // Keep WebM VP8 within a snappy max short side for single-threaded WASM
+    if (format === 'webm') {
+      const shortSide = Math.min(safeW, safeH);
+      if (shortSide > 720 && safeFrames > 180) {
+        scale = Math.min(scale, 720 / shortSide);
+      }
+    }
+  }
+
+  if (scale >= 0.99) {
+    return { width: safeW, height: safeH, scaled: false };
+  }
+
+  // Never shrink below a readable minimum short side of 320px
+  const minScale = Math.min(1, 320 / Math.max(1, Math.min(safeW, safeH)));
+  const finalScale = Math.max(minScale, scale);
+  const outW = ensureEvenDown(safeW * finalScale);
+  const outH = ensureEvenDown(safeH * finalScale);
+  return { width: outW, height: outH, scaled: outW !== safeW || outH !== safeH };
+}
+
+export function isFfmpegMemoryError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /memory access out of bounds|out of memory|aborted|runtimeerror|allocation/i.test(msg);
+}
 
 export function estimateFileSizeMB(
   durationSeconds: number,
@@ -57,12 +135,28 @@ export function buildFfmpegExportArgs(
       ...audioInput,
       '-c:v',
       'libvpx',
+      '-deadline',
+      'realtime',
+      '-cpu-used',
+      '8',
+      '-lag-in-frames',
+      '0',
+      '-error-resilient',
+      '1',
+      '-g',
+      String(Math.max(12, Math.round(fps))),
+      '-qmin',
+      '4',
+      '-qmax',
+      '52',
+      '-auto-alt-ref',
+      '0',
+      '-threads',
+      '1',
       '-b:v',
       `${settings.videoBitrateMbps}M`,
       '-pix_fmt',
       'yuv420p',
-      '-auto-alt-ref',
-      '0',
       ...(hasAudio ? ['-c:a', 'libopus', '-b:a', `${settings.audioBitrateKbps}k`, '-shortest'] : ['-an']),
       'output.webm',
     ];
@@ -76,6 +170,14 @@ export function buildFfmpegExportArgs(
     'libx264',
     '-preset',
     'ultrafast',
+    '-tune',
+    'zerolatency',
+    '-bf',
+    '0',
+    '-g',
+    String(Math.max(12, Math.round(fps))),
+    '-threads',
+    '1',
     '-b:v',
     `${settings.videoBitrateMbps}M`,
     '-pix_fmt',
@@ -287,10 +389,23 @@ function encodeAudioBufferToWav(buffer: AudioBuffer): Uint8Array {
 
 let cachedFfmpeg: FFmpeg | null = null;
 let ffmpegLoaded = false;
+let activeFfmpegLogHandler: ((msg: string) => void) | null = null;
+
+function resetFfmpegInstance(): void {
+  const prev = cachedFfmpeg;
+  cachedFfmpeg = null;
+  ffmpegLoaded = false;
+  if (prev) {
+    try {
+      prev.terminate();
+    } catch {
+      // Ignore terminate errors on already-crashed WASM workers
+    }
+  }
+}
 
 async function ensureFfmpegLoaded(
-  onProgress: (p: ExportProgress) => void,
-  onLog: (msg: string) => void
+  onProgress: (p: ExportProgress) => void
 ): Promise<FFmpeg> {
   if (cachedFfmpeg && ffmpegLoaded) return cachedFfmpeg;
 
@@ -302,7 +417,9 @@ async function ensureFfmpegLoaded(
 
   const ffmpeg = new FFmpeg();
   ffmpeg.on('log', ({ message }) => {
-    if (message.trim()) onLog(message);
+    if (message.trim() && activeFfmpegLogHandler) {
+      activeFfmpegLogHandler(message);
+    }
   });
 
   const baseURL = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
@@ -320,7 +437,8 @@ export async function exportWithWebCodecs(
   mediaMap: Map<string, MediaRuntimeEntry>,
   settings: ExportSettings,
   onProgress: (p: ExportProgress) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  customFonts: ReadonlyArray<GoogleFontEntry> = []
 ): Promise<Blob> {
   const duration = Math.max(
     0.5,
@@ -359,6 +477,7 @@ export async function exportWithWebCodecs(
 
   let chosenCodec: string | null = null;
   let usedHardware = false;
+  let usedRealtimeLatency = true;
 
   const accelerations: HardwareAcceleration[] = settings.preferHardware
     ? ['prefer-hardware', 'prefer-software']
@@ -366,23 +485,29 @@ export async function exportWithWebCodecs(
 
   for (const accel of accelerations) {
     for (const codec of codecCandidates) {
-      try {
-        const res = await VideoEncoder.isConfigSupported({
-          codec,
-          width,
-          height,
-          bitrate: settings.videoBitrateMbps * 1_000_000,
-          framerate: fps,
-          hardwareAcceleration: accel,
-        });
-        if (res.supported) {
-          chosenCodec = codec;
-          usedHardware = accel === 'prefer-hardware';
-          break;
+      for (const latencyMode of ['realtime', 'quality'] as LatencyMode[]) {
+        try {
+          const res = await VideoEncoder.isConfigSupported({
+            codec,
+            width,
+            height,
+            bitrate: settings.videoBitrateMbps * 1_000_000,
+            bitrateMode: 'variable',
+            framerate: fps,
+            hardwareAcceleration: accel,
+            latencyMode,
+          });
+          if (res.supported) {
+            chosenCodec = codec;
+            usedHardware = accel === 'prefer-hardware';
+            usedRealtimeLatency = latencyMode === 'realtime';
+            break;
+          }
+        } catch {
+          // continue
         }
-      } catch {
-        // continue
       }
+      if (chosenCodec) break;
     }
     if (chosenCodec) break;
   }
@@ -439,18 +564,23 @@ export async function exportWithWebCodecs(
     },
   });
 
+  // Realtime latency avoids B-frame reordering so exported MP4s never freeze at low bitrates
   videoEncoder.configure({
     codec: chosenCodec,
     width,
     height,
     bitrate: settings.videoBitrateMbps * 1_000_000,
+    bitrateMode: 'variable',
     framerate: fps,
     hardwareAcceleration: usedHardware ? 'prefer-hardware' : 'prefer-software',
-    latencyMode: 'quality',
+    latencyMode: usedRealtimeLatency ? 'realtime' : 'quality',
   });
+
+  pauseVideoElementsForExport(mediaMap);
 
   const startTs = performance.now();
   const frameDurationUs = Math.round(1_000_000 / fps);
+  let audioEncoder: AudioEncoder | null = null;
 
   try {
     for (let i = 0; i < totalFrames; i++) {
@@ -458,21 +588,27 @@ export async function exportWithWebCodecs(
       if (encoderError) throw encoderError;
 
       const time = i / fps;
-      await seekVideoElementsForTime(project, mediaMap, time);
-      renderCompositeFrame(ctx, project, mediaMap, time, width, height, { pool });
+      await renderCompositeFrameForExport(ctx, project, mediaMap, time, width, height, {
+        pool,
+        customFonts,
+        skipSnapshot: true,
+      });
 
       const frame = new VideoFrame(renderCanvas, {
         timestamp: i * frameDurationUs,
         duration: frameDurationUs,
       });
 
-      const keyFrame = i % (fps * 2) === 0;
+      // 1-second keyframe interval ensures smooth playback and seeking even at low bitrates
+      const keyFrame = i % Math.max(1, fps) === 0;
       videoEncoder.encode(frame, { keyFrame });
       frame.close();
 
-      // Backpressure guard so memory stays flat at 4K
-      while (videoEncoder.encodeQueueSize > 8) {
-        await new Promise((r) => setTimeout(r, 8));
+      // Tight backpressure prevents encoder stalls/drops at low bitrate and high resolutions
+      while (videoEncoder.encodeQueueSize > 4) {
+        if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+        if (encoderError) throw encoderError;
+        await new Promise((r) => setTimeout(r, 6));
       }
 
       if (i % 2 === 0 || i === totalFrames - 1) {
@@ -495,8 +631,13 @@ export async function exportWithWebCodecs(
       }
     }
 
-    await videoEncoder.flush();
-    videoEncoder.close();
+    if (videoEncoder.state !== 'closed') {
+      await videoEncoder.flush();
+    }
+    if (encoderError) throw encoderError;
+    if (videoEncoder.state !== 'closed') {
+      videoEncoder.close();
+    }
 
     if (canEncodeAac && mixedAudio) {
       onProgress({
@@ -506,7 +647,7 @@ export async function exportWithWebCodecs(
         usedHardware,
       });
 
-      const audioEncoder = new AudioEncoder({
+      audioEncoder = new AudioEncoder({
         output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
         error: (err) => {
           encoderError = err instanceof Error ? err : new Error(String(err));
@@ -524,6 +665,7 @@ export async function exportWithWebCodecs(
       const chunkFrames = 1024;
       for (let offset = 0; offset < mixedAudio.length; offset += chunkFrames) {
         if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+        if (encoderError) throw encoderError;
         const count = Math.min(chunkFrames, mixedAudio.length - offset);
         const planar = new Float32Array(count * 2);
         planar.set(chL.subarray(offset, offset + count), 0);
@@ -539,9 +681,20 @@ export async function exportWithWebCodecs(
         });
         audioEncoder.encode(audioData);
         audioData.close();
+
+        while (audioEncoder.encodeQueueSize > 16) {
+          if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
+          if (encoderError) throw encoderError;
+          await new Promise((r) => setTimeout(r, 4));
+        }
       }
-      await audioEncoder.flush();
-      audioEncoder.close();
+      if (audioEncoder.state !== 'closed') {
+        await audioEncoder.flush();
+      }
+      if (encoderError) throw encoderError;
+      if (audioEncoder.state !== 'closed') {
+        audioEncoder.close();
+      }
     }
 
     onProgress({
@@ -556,7 +709,20 @@ export async function exportWithWebCodecs(
     return new Blob([target.buffer], { type: 'video/mp4' });
   } catch (err) {
     pool.dispose();
-    if (videoEncoder.state !== 'closed') videoEncoder.close();
+    if (videoEncoder.state !== 'closed') {
+      try {
+        videoEncoder.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+    if (audioEncoder && audioEncoder.state !== 'closed') {
+      try {
+        audioEncoder.close();
+      } catch {
+        // Ignore close error
+      }
+    }
     throw err;
   }
 }
@@ -567,7 +733,8 @@ export async function exportWithFfmpegWasm(
   settings: ExportSettings,
   onProgress: (p: ExportProgress) => void,
   onLog: (msg: string) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  customFonts: ReadonlyArray<GoogleFontEntry> = []
 ): Promise<Blob> {
   const duration = Math.max(
     0.5,
@@ -578,11 +745,31 @@ export async function exportWithFfmpegWasm(
       project.imageOverlays ?? []
     )
   );
-  const { width, height } = computeExportDimensions(project.aspectRatio, settings.resolution);
+  const rawDims = computeExportDimensions(project.aspectRatio, settings.resolution);
   const fps = settings.format === 'gif' ? Math.min(15, settings.fps) : settings.fps;
+  const effDims = computeFfmpegEffectiveDimensions(
+    rawDims.width,
+    rawDims.height,
+    settings.format,
+    fps,
+    duration
+  );
+  const { width, height } = effDims;
+  const jpegQuality = computeFfmpegJpegQuality(settings.videoBitrateMbps, width, height);
   const totalFrames = Math.max(1, Math.ceil(duration * fps));
 
-  const ffmpeg = await ensureFfmpegLoaded(onProgress, onLog);
+  activeFfmpegLogHandler = onLog;
+  if (effDims.scaled) {
+    onLog(
+      `[Reel Studio] Optimizando memoria WASM: ${rawDims.width}×${rawDims.height} → ${width}×${height} (JPEG q=${jpegQuality.toFixed(2)})`
+    );
+  }
+
+  let ffmpeg: FFmpeg | null = null;
+  let progressHandler: (({ progress }: { progress: number }) => void) | null = null;
+  let crashed = false;
+  let abortedDuringExec = false;
+
   const renderCanvas = document.createElement('canvas');
   renderCanvas.width = width;
   renderCanvas.height = height;
@@ -592,11 +779,19 @@ export async function exportWithFfmpegWasm(
   const pool = new ScratchCanvasPool();
   const createdFiles: string[] = [];
 
+  const onAbort = () => {
+    abortedDuringExec = true;
+    resetFfmpegInstance();
+  };
+
   try {
+    ffmpeg = await ensureFfmpegLoaded(onProgress);
+    pauseVideoElementsForExport(mediaMap);
+
     onProgress({
       phase: 'rendering',
-      percent: 12,
-      message: `Renderizando ${totalFrames} fotogramas para FFmpeg...`,
+      percent: 10,
+      message: `Renderizando ${totalFrames} fotogramas (${width}×${height})...`,
       currentFrame: 0,
       totalFrames,
     });
@@ -604,11 +799,14 @@ export async function exportWithFfmpegWasm(
     for (let i = 0; i < totalFrames; i++) {
       if (signal.aborted) throw new Error('Exportación cancelada por el usuario.');
       const time = i / fps;
-      await seekVideoElementsForTime(project, mediaMap, time);
-      renderCompositeFrame(ctx, project, mediaMap, time, width, height, { pool });
+      await renderCompositeFrameForExport(ctx, project, mediaMap, time, width, height, {
+        pool,
+        customFonts,
+        skipSnapshot: true,
+      });
 
       const blob = await new Promise<Blob | null>((resolve) =>
-        renderCanvas.toBlob(resolve, 'image/jpeg', 0.92)
+        renderCanvas.toBlob(resolve, 'image/jpeg', jpegQuality)
       );
       if (!blob) throw new Error('Error capturando fotograma para FFmpeg.');
       const data = new Uint8Array(await blob.arrayBuffer());
@@ -616,26 +814,28 @@ export async function exportWithFfmpegWasm(
       await ffmpeg.writeFile(frameName, data);
       createdFiles.push(frameName);
 
-      if (i % 3 === 0 || i === totalFrames - 1) {
+      if (i % 4 === 0 || i === totalFrames - 1) {
         onProgress({
           phase: 'rendering',
-          percent: Math.round(12 + ((i + 1) / totalFrames) * 52),
+          percent: Math.round(10 + ((i + 1) / totalFrames) * 52),
           message: `Renderizando fotograma ${i + 1} de ${totalFrames}...`,
           currentFrame: i + 1,
           totalFrames,
         });
+        await new Promise((r) => setTimeout(r, 0));
       }
     }
 
+    const audioSampleRate = settings.format === 'webm' ? 48000 : 44100;
     const mixedAudio =
       settings.includeAudio && settings.format !== 'gif'
-        ? mixTimelineAudioBuffer(project, mediaMap, duration, 44100)
+        ? mixTimelineAudioBuffer(project, mediaMap, duration, audioSampleRate)
         : null;
 
     if (mixedAudio) {
       onProgress({
         phase: 'muxing',
-        percent: 66,
+        percent: 64,
         message: 'Preparando pista de audio estéreo...',
       });
       await ffmpeg.writeFile('mix.wav', encodeAudioBufferToWav(mixedAudio));
@@ -646,20 +846,26 @@ export async function exportWithFfmpegWasm(
     const outputFile = args[args.length - 1];
     createdFiles.push(outputFile);
 
-    const progressHandler = ({ progress }: { progress: number }) => {
+    progressHandler = ({ progress }: { progress: number }) => {
       const clamped = Math.max(0, Math.min(1, progress));
       onProgress({
         phase: 'encoding',
-        percent: Math.round(68 + clamped * 29),
+        percent: Math.round(66 + clamped * 31),
         message: `Codificando con FFmpeg.wasm (${Math.round(clamped * 100)}%)...`,
         usedHardware: false,
       });
     };
 
     ffmpeg.on('progress', progressHandler);
+    signal.addEventListener('abort', onAbort, { once: true });
     onLog(`$ ffmpeg ${args.join(' ')}`);
+
     const exitCode = await ffmpeg.exec(args);
-    ffmpeg.off('progress', progressHandler);
+    signal.removeEventListener('abort', onAbort);
+
+    if (signal.aborted || abortedDuringExec) {
+      throw new Error('Exportación cancelada por el usuario.');
+    }
 
     if (exitCode !== 0) {
       throw new Error(`FFmpeg finalizó con código de error ${exitCode}.`);
@@ -679,10 +885,32 @@ export async function exportWithFfmpegWasm(
     };
 
     return new Blob([bytes.buffer as ArrayBuffer], { type: mimeMap[settings.format] });
+  } catch (err) {
+    if (isFfmpegMemoryError(err)) {
+      crashed = true;
+      resetFfmpegInstance();
+      throw new Error(
+        'FFmpeg.wasm se quedó sin memoria para este video. Usa el motor WebCodecs GPU o reduce la resolución/FPS.'
+      );
+    }
+    throw err;
   } finally {
+    signal.removeEventListener('abort', onAbort);
     pool.dispose();
-    for (const file of createdFiles) {
-      await ffmpeg.deleteFile(file).catch(() => {});
+    if (ffmpeg && !crashed && !abortedDuringExec) {
+      if (progressHandler) {
+        try {
+          ffmpeg.off('progress', progressHandler);
+        } catch {
+          // Ignore listener cleanup errors
+        }
+      }
+      for (const file of createdFiles) {
+        await ffmpeg.deleteFile(file).catch(() => {});
+      }
+    }
+    if (activeFfmpegLogHandler === onLog) {
+      activeFfmpegLogHandler = null;
     }
   }
 }

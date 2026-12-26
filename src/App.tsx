@@ -365,14 +365,15 @@ export default function App() {
     const newClipId = createId('vclip');
     commitChange((draft) => {
       const isFirst = draft.videoClips.length === 0;
+      const isImage = asset.kind === 'image';
       const newClip: VideoClip = {
         id: newClipId,
         assetId,
         name: asset.name,
         start: 0,
-        sourceDuration: asset.duration,
+        sourceDuration: isImage ? 60 : asset.duration,
         trimStart: 0,
-        trimEnd: Math.min(asset.duration, asset.kind === 'image' ? 5 : asset.duration),
+        trimEnd: isImage ? 5 : asset.duration,
         speed: 1,
         volume: 1,
         muted: false,

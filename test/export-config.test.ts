@@ -5,7 +5,13 @@ import {
   computeExportDimensions,
   computeWatermarkPosition,
 } from '../src/mods/compositor.ts';
-import { buildFfmpegExportArgs, estimateFileSizeMB } from '../src/mods/export-engine.ts';
+import {
+  buildFfmpegExportArgs,
+  computeFfmpegEffectiveDimensions,
+  computeFfmpegJpegQuality,
+  estimateFileSizeMB,
+  isFfmpegMemoryError,
+} from '../src/mods/export-engine.ts';
 import { DEFAULT_WATERMARK, type ExportSettings } from '../src/mods/types.ts';
 
 test('computeExportDimensions guarantees even dimensions for all aspect ratios and resolutions', () => {
@@ -41,17 +47,52 @@ test('buildFfmpegExportArgs constructs valid MP4, WebM, MOV, and GIF pipelines',
   };
   const mp4 = buildFfmpegExportArgs(base, 30, true);
   assert.ok(mp4.includes('libx264'));
+  assert.ok(mp4.includes('zerolatency'));
+  assert.ok(mp4.includes('-bf') && mp4.includes('0'));
   assert.ok(mp4.includes('aac'));
   assert.equal(mp4[mp4.length - 1], 'output.mp4');
 
   const webm = buildFfmpegExportArgs({ ...base, format: 'webm' }, 30, false);
   assert.ok(webm.includes('libvpx'));
+  assert.ok(webm.includes('-deadline') && webm.includes('realtime'));
+  assert.ok(webm.includes('-cpu-used') && webm.includes('8'));
+  assert.ok(webm.includes('-lag-in-frames') && webm.includes('0'));
   assert.ok(webm.includes('-an'));
   assert.equal(webm[webm.length - 1], 'output.webm');
 
   const gif = buildFfmpegExportArgs({ ...base, format: 'gif' }, 30, false);
   assert.ok(gif.some((a) => a.includes('palettegen')));
   assert.equal(gif[gif.length - 1], 'output.gif');
+});
+
+test('computeFfmpegEffectiveDimensions keeps WASM exports even and inside safe pixel-frame budgets', () => {
+  const shortWebm = computeFfmpegEffectiveDimensions(1280, 720, 'webm', 24, 5);
+  assert.deepEqual(shortWebm, { width: 1280, height: 720, scaled: false });
+
+  const long1080Webm = computeFfmpegEffectiveDimensions(1920, 1080, 'webm', 30, 19.2);
+  assert.equal(long1080Webm.scaled, true);
+  assert.equal(long1080Webm.width % 2, 0);
+  assert.equal(long1080Webm.height % 2, 0);
+  assert.ok(long1080Webm.width < 1920 && long1080Webm.height < 1080);
+
+  const gif = computeFfmpegEffectiveDimensions(1920, 1080, 'gif', 15, 6);
+  assert.equal(gif.scaled, true);
+  assert.ok(Math.max(gif.width, gif.height) <= 640);
+  assert.equal(gif.width % 2, 0);
+  assert.equal(gif.height % 2, 0);
+});
+
+test('computeFfmpegJpegQuality adapts quality to bitrate and resolution', () => {
+  const lowFullHd = computeFfmpegJpegQuality(4, 1920, 1080);
+  const highHd = computeFfmpegJpegQuality(24, 1280, 720);
+  assert.ok(lowFullHd < highHd);
+  assert.ok(lowFullHd >= 0.6 && highHd <= 0.85);
+});
+
+test('isFfmpegMemoryError recognizes WASM memory trap messages', () => {
+  assert.equal(isFfmpegMemoryError(new Error('RuntimeError: memory access out of bounds')), true);
+  assert.equal(isFfmpegMemoryError('Aborted(OOM)'), true);
+  assert.equal(isFfmpegMemoryError(new Error('Exportación cancelada por el usuario.')), false);
 });
 
 test('estimateFileSizeMB scales with bitrate and duration', () => {
