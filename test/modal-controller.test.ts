@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  clampContextMenuPosition,
   clampModalPosition,
   getInitialModalPosition,
   getModalTitle,
@@ -8,6 +9,7 @@ import {
   isSameModal,
   NO_MODAL,
   resolveModalFromSelection,
+  shouldCloseModalOnDelete,
 } from '../src/mods/modal-controller.ts';
 
 test('resolveModalFromSelection maps every selection kind to one modal state', () => {
@@ -72,4 +74,23 @@ test('getModalTitle and isSameModal return consistent labels and equality checks
   assert.equal(getModalTitle({ kind: 'export' }), 'Exportar video en alta resolución');
   assert.equal(isSameModal({ kind: 'text', id: 'a' }, { kind: 'text', id: 'a' }), true);
   assert.equal(isSameModal({ kind: 'text', id: 'a' }, { kind: 'image', id: 'a' }), false);
+});
+
+test('clampContextMenuPosition keeps fullscreen context menu inside viewport edges', () => {
+  assert.deepEqual(
+    clampContextMenuPosition({ x: 1400, y: 860 }, { width: 240, height: 180 }, { width: 1440, height: 900 }),
+    { x: 1192, y: 712 }
+  );
+  assert.deepEqual(
+    clampContextMenuPosition({ x: -10, y: 2 }, { width: 240, height: 180 }, { width: 1440, height: 900 }),
+    { x: 8, y: 8 }
+  );
+});
+
+test('shouldCloseModalOnDelete only closes when the deleted item matches the open modal', () => {
+  assert.equal(shouldCloseModalOnDelete({ kind: 'video', id: 'v1' }, 'video', 'v1'), true);
+  assert.equal(shouldCloseModalOnDelete({ kind: 'video', id: 'v1' }, 'video', 'v2'), false);
+  assert.equal(shouldCloseModalOnDelete({ kind: 'video', id: 'v1' }, 'audio', 'v1'), false);
+  assert.equal(shouldCloseModalOnDelete({ kind: 'transition', clipId: 'v2' }, 'transition', 'v2'), true);
+  assert.equal(shouldCloseModalOnDelete({ kind: 'audio', id: 'a1' }, 'audio'), true);
 });

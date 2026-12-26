@@ -127,3 +127,37 @@ export function getInitialModalPosition(
     containerSize
   );
 }
+
+/**
+ * Clamps a floating context menu inside the active stage/viewport bounds so it
+ * never clips off-screen in fullscreen or small windows.
+ */
+export function clampContextMenuPosition(
+  pos: ModalPosition,
+  menuSize: RectSize,
+  containerSize: RectSize,
+  margin = 8
+): ModalPosition {
+  const maxX = Math.max(margin, containerSize.width - Math.max(120, menuSize.width) - margin);
+  const maxY = Math.max(margin, containerSize.height - Math.max(80, menuSize.height) - margin);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(margin, pos.x))),
+    y: Math.round(Math.min(maxY, Math.max(margin, pos.y))),
+  };
+}
+
+/**
+ * Returns true if the currently open modal is editing the item that was just deleted,
+ * preventing stale "no longer available" zombie modals.
+ */
+export function shouldCloseModalOnDelete(
+  modal: ActiveModalState,
+  deletedKind: 'text' | 'image' | 'video' | 'audio' | 'transition',
+  deletedId?: string
+): boolean {
+  if (modal.kind !== deletedKind) return false;
+  if (!deletedId) return true;
+  if (modal.kind === 'transition') return modal.clipId === deletedId;
+  return modal.id === deletedId;
+}
+

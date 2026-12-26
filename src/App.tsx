@@ -10,6 +10,7 @@ import {
   isEditModalKind,
   NO_MODAL,
   resolveModalFromSelection,
+  shouldCloseModalOnDelete,
   type ActiveModalState,
 } from './mods/modal-controller.ts';
 import {
@@ -101,6 +102,7 @@ export default function App() {
   let lastFrameTs = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let dragSnapshotTaken = false;
+  const videoListenerCleanups: Array<() => void> = [];
 
   const totalDuration = createMemo(() =>
     Math.max(
@@ -273,6 +275,7 @@ export default function App() {
     if (project().audioClips.length === 0) return;
     commitChange((draft) => ({ ...draft, audioClips: [] }));
     if (selection()?.kind === 'audio') setSelection(null);
+    if (shouldCloseModalOnDelete(activeModal(), 'audio')) closeModal();
     resyncAudioIfPlaying();
     showToast('Todos los audios fueron eliminados');
   };
@@ -315,9 +318,14 @@ export default function App() {
       try {
         const entry = await createMediaAssetFromFile(file);
         if (entry.videoEl) {
+          const videoEl = entry.videoEl;
           const repaint = () => setRenderVersion((v) => v + 1);
-          entry.videoEl.addEventListener('loadeddata', repaint);
-          entry.videoEl.addEventListener('seeked', repaint);
+          videoEl.addEventListener('loadeddata', repaint);
+          videoEl.addEventListener('seeked', repaint);
+          videoListenerCleanups.push(() => {
+            videoEl.removeEventListener('loadeddata', repaint);
+            videoEl.removeEventListener('seeked', repaint);
+          });
         }
         mediaMap.set(entry.asset.id, entry);
         setAssets((prev) => [entry.asset, ...prev]);
@@ -517,6 +525,7 @@ export default function App() {
     if (selection()?.kind === 'text' && (selection() as { kind: 'text'; id: string }).id === id) {
       setSelection(null);
     }
+    if (shouldCloseModalOnDelete(activeModal(), 'text', id)) closeModal();
     showToast('Capa de texto eliminada');
   };
 
@@ -561,6 +570,7 @@ export default function App() {
     if (selection()?.kind === 'image' && (selection() as { kind: 'image'; id: string }).id === id) {
       setSelection(null);
     }
+    if (shouldCloseModalOnDelete(activeModal(), 'image', id)) closeModal();
     showToast('Imagen superpuesta eliminada');
   };
 
@@ -601,6 +611,7 @@ export default function App() {
     setSelection({ kind: 'text', id });
     void loadGoogleFont(family).then(() => setRenderVersion((v) => v + 1));
     showToast(`Capa de texto creada con ${family}`);
+    return id;
   };
 
   const splitAtPlayhead = (explicitClipId?: string) => {
@@ -659,6 +670,7 @@ export default function App() {
         videoClips: removeVideoClip(draft.videoClips, sel.id),
       }));
       setSelection(null);
+      if (shouldCloseModalOnDelete(activeModal(), 'video', sel.id)) closeModal();
       showToast('Clip eliminado');
     } else if (sel.kind === 'audio') {
       commitChange((draft) => ({
@@ -666,6 +678,7 @@ export default function App() {
         audioClips: draft.audioClips.filter((a) => a.id !== sel.id),
       }));
       setSelection(null);
+      if (shouldCloseModalOnDelete(activeModal(), 'audio', sel.id)) closeModal();
       resyncAudioIfPlaying();
       showToast('Audio eliminado');
     } else if (sel.kind === 'text') {
@@ -737,6 +750,8 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       if (rafId) cancelAnimationFrame(rafId);
       if (toastTimer) clearTimeout(toastTimer);
+      for (const cleanup of videoListenerCleanups) cleanup();
+      videoListenerCleanups.length = 0;
       audioEngine.dispose();
     };
   });
@@ -831,6 +846,7 @@ export default function App() {
 
         <PreviewCanvas
           project={project()}
+          assets={assets()}
           mediaMap={mediaMap}
           customFonts={customFonts()}
           playhead={playhead()}
@@ -839,6 +855,7 @@ export default function App() {
           selectedTextId={selectedTextId()}
           activeModal={activeModal()}
           renderVersion={renderVersion()}
+          toastMsg={toastMsg()}
           onTogglePlay={togglePlay}
           onPause={stopPlayback}
           onSeek={seekTo}
@@ -929,6 +946,7 @@ export default function App() {
               videoClips: removeVideoClip(draft.videoClips, id),
             }));
             setSelection(null);
+            if (shouldCloseModalOnDelete(activeModal(), 'video', id)) closeModal();
             showToast('Clip eliminado');
           }}
           onMoveClipOrder={(id, dir) => {
@@ -966,6 +984,7 @@ export default function App() {
               audioClips: draft.audioClips.filter((a) => a.id !== id),
             }));
             setSelection(null);
+            if (shouldCloseModalOnDelete(activeModal(), 'audio', id)) closeModal();
             resyncAudioIfPlaying();
             showToast('Audio eliminado');
           }}
@@ -977,6 +996,22 @@ export default function App() {
           onDeleteImage={handleDeleteImage}
           onCreateProject={handleCreateNewProject}
           onFontLoaded={() => setRenderVersion((v) => v + 1)}
+          onCommitHistory={commitDragEnd}
+          onAddTextAtPlayhead={() => {
+            const id = addTextWithFont('Montserrat');
+            openModal({ kind: 'text', id });
+          }}
+          onAddImageOverlayAsset={(assetId) => {
+            addImageOverlayAsset(assetId);
+            const sel = selection();
+            if (sel?.kind === 'image') openModal({ kind: 'image', id: sel.id });
+          }}
+          onAddAudioAsset={(assetId) => {
+            addAudioAssetToTimeline(assetId);
+            const sel = selection();
+            if (sel?.kind === 'audio') openModal({ kind: 'audio', id: sel.id });
+          }}
+          onRequestUpload={handleRequestUpload}
           onRegisterFullscreenToggle={(fn) => {
             toggleFullscreenFn = fn;
           }}
@@ -1019,6 +1054,7 @@ export default function App() {
               videoClips: removeVideoClip(draft.videoClips, id),
             }));
             setSelection(null);
+            if (shouldCloseModalOnDelete(activeModal(), 'video', id)) closeModal();
             showToast('Clip eliminado');
           }}
           onMoveClipOrder={(id, dir) => {
@@ -1056,6 +1092,7 @@ export default function App() {
               audioClips: draft.audioClips.filter((a) => a.id !== id),
             }));
             setSelection(null);
+            if (shouldCloseModalOnDelete(activeModal(), 'audio', id)) closeModal();
             resyncAudioIfPlaying();
             showToast('Audio eliminado');
           }}

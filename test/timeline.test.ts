@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  clampVideoTrimRange,
   cloneProject,
   createHistoryStack,
   duplicateVideoClip,
@@ -264,5 +265,18 @@ test('pxDeltaToTime preserves sign for dragging left and right', () => {
   assert.equal(pxDeltaToTime(-128, 64), -2);
   assert.equal(pxDeltaToTime(0, 64), 0);
   assert.equal(pxDeltaToTime(-16, 2), -2); // zoom clamped to 8
+});
+
+test('clampVideoTrimRange respects source bounds and speed-adjusted minimum duration', () => {
+  const startClamped = clampVideoTrimRange('start', 9.9, 1, 10, 10, 2);
+  assert.equal(startClamped.trimStart, 9.2); // 10 - 0.4*2
+  assert.equal(startClamped.trimEnd, 10);
+
+  const endClamped = clampVideoTrimRange('end', 1.1, 1, 8, 10, 2);
+  assert.equal(endClamped.trimStart, 1);
+  assert.equal(endClamped.trimEnd, 1.8); // 1 + 0.4*2
+
+  const negStart = clampVideoTrimRange('start', -5, 0.5, 5, 10, 1);
+  assert.equal(negStart.trimStart, 0);
 });
 

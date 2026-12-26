@@ -256,6 +256,35 @@ export function trimVideoClip(
   return recalculateClipStarts(next);
 }
 
+/**
+ * Safely clamps video trim start/end points so they never cross, invert, or
+ * fall below MIN_CLIP_DURATION on the timeline (accounting for playback speed).
+ */
+export function clampVideoTrimRange(
+  edge: 'start' | 'end',
+  nextValue: number,
+  currentTrimStart: number,
+  currentTrimEnd: number,
+  sourceDuration: number,
+  speed: number
+): { trimStart: number; trimEnd: number } {
+  const safeSpeed = clamp(speed || 1, 0.25, 4);
+  const safeDur = Math.max(MIN_CLIP_DURATION, sourceDuration);
+  const minSourceSpan = Math.min(safeDur, MIN_CLIP_DURATION * safeSpeed);
+  if (edge === 'start') {
+    const clampedStart = clamp(nextValue, 0, Math.max(0, currentTrimEnd - minSourceSpan));
+    return {
+      trimStart: Number(clampedStart.toFixed(2)),
+      trimEnd: clamp(currentTrimEnd, clampedStart + minSourceSpan, safeDur),
+    };
+  }
+  const clampedEnd = clamp(nextValue, Math.min(safeDur, currentTrimStart + minSourceSpan), safeDur);
+  return {
+    trimStart: clamp(currentTrimStart, 0, Math.max(0, clampedEnd - minSourceSpan)),
+    trimEnd: Number(clampedEnd.toFixed(2)),
+  };
+}
+
 export function reorderVideoClip(
   clips: VideoClip[],
   fromIndex: number,

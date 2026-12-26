@@ -5,7 +5,7 @@ import {
   type TextBoxBounds,
 } from '../mods/compositor.ts';
 import type { GoogleFontEntry } from '../mods/fonts.ts';
-import type { ActiveModalState } from '../mods/modal-controller.ts';
+import { clampContextMenuPosition, type ActiveModalState } from '../mods/modal-controller.ts';
 import { clamp, formatTimecode } from '../mods/timeline.ts';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -14,24 +14,30 @@ import {
   type ColorGrade,
   type EditorProject,
   type ImageOverlay,
+  type MediaAsset,
   type MediaRuntimeEntry,
   type TextOverlay,
   type VideoClip,
 } from '../mods/types.ts';
 import styles from '../styles/preview.module.css';
 import {
+  AudioIcon,
+  ImageIcon,
   MaximizeIcon,
   MinimizeIcon,
   PauseIcon,
   PlayIcon,
   SkipBackIcon,
   SkipForwardIcon,
+  TextIcon,
+  UploadIcon,
 } from './Icons.tsx';
 import type { NewProjectOptions } from './NewProjectModal.tsx';
 import { StudioModal } from './StudioModal.tsx';
 
 export interface PreviewCanvasProps {
   project: EditorProject;
+  assets: MediaAsset[];
   mediaMap: Map<string, MediaRuntimeEntry>;
   customFonts: GoogleFontEntry[];
   playhead: number;
@@ -40,6 +46,7 @@ export interface PreviewCanvasProps {
   selectedTextId: string | null;
   activeModal: ActiveModalState;
   renderVersion: number;
+  toastMsg?: string | null;
   onTogglePlay: () => void;
   onPause: () => void;
   onSeek: (time: number) => void;
@@ -67,6 +74,11 @@ export interface PreviewCanvasProps {
   onDeleteImage: (id: string) => void;
   onCreateProject: (options: NewProjectOptions) => void;
   onFontLoaded: () => void;
+  onCommitHistory?: () => void;
+  onAddTextAtPlayhead: () => void;
+  onAddImageOverlayAsset: (assetId: string) => void;
+  onAddAudioAsset: (assetId: string) => void;
+  onRequestUpload: (accept: string, purpose?: 'media' | 'overlay-image' | 'watermark-image') => void;
   onRegisterFullscreenToggle?: (fn: () => void) => void;
 }
 
@@ -85,6 +97,18 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
 
   const [isDragging, setIsDragging] = createSignal(false);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
+  const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number } | null>(null);
+  const [contextSubmenu, setContextSubmenu] = createSignal<'image' | 'audio' | null>(null);
+
+  const imageAssets = createMemo(() => props.assets.filter((a) => a.kind === 'image'));
+  const audioAssets = createMemo(() =>
+    props.assets.filter((a) => a.kind === 'audio' || a.kind === 'synth-audio')
+  );
+
+  const closeContextMenu = () => {
+    setContextMenu(null);
+    setContextSubmenu(null);
+  };
 
   const dims = createMemo(() => computeExportDimensions(props.project.aspectRatio, '720p'));
 
@@ -148,12 +172,33 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
     const onFsChange = () => {
       const active = Boolean(document.fullscreenElement && document.fullscreenElement === stageRef);
       setIsFullscreen(active);
+      if (!active) closeContextMenu();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && contextMenu()) {
+        e.stopPropagation();
+        closeContextMenu();
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   });
+
+  const handleStageContextMenu = (e: MouseEvent) => {
+    if (!isFullscreen()) return;
+    e.preventDefault();
+    const clamped = clampContextMenuPosition(
+      { x: e.clientX, y: e.clientY },
+      { width: 248, height: 220 },
+      { width: window.innerWidth, height: window.innerHeight }
+    );
+    setContextSubmenu(null);
+    setContextMenu(clamped);
+  };
 
   const clientToCanvas = (clientX: number, clientY: number) => {
     const canvas = canvasRef;
@@ -264,6 +309,10 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
       }}
       class={styles.stage}
       aria-label="Vista previa del video"
+      onContextMenu={handleStageContextMenu}
+      onPointerDown={() => {
+        if (contextMenu()) closeContextMenu();
+      }}
     >
       <div class={styles.canvasArea}>
         <div class={styles.canvasFrame}>
@@ -279,6 +328,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
+            onLostPointerCapture={handlePointerUp}
             onDblClick={handleCanvasDblClick}
           />
         </div>
@@ -289,6 +339,7 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
           mediaMap={props.mediaMap}
           customFonts={props.customFonts}
           duration={props.duration}
+          playhead={props.playhead}
           isFullscreen={isFullscreen()}
           onUpdateVideoClip={props.onUpdateVideoClip}
           onUpdateVideoColor={props.onUpdateVideoColor}
@@ -307,8 +358,149 @@ export function PreviewCanvas(props: PreviewCanvasProps) {
           onDeleteImage={props.onDeleteImage}
           onCreateProject={props.onCreateProject}
           onFontLoaded={props.onFontLoaded}
+          onCommitHistory={props.onCommitHistory}
           onClose={props.onCloseModal}
         />
+
+        <Show when={isFullscreen() && contextMenu()}>
+          {(menuPos) => (
+            <div
+              class={styles.contextMenu}
+              role="menu"
+              aria-label="Agregar elemento en pantalla completa"
+              data-testid="fullscreen-context-menu"
+              style={{ left: `${menuPos().x}px`, top: `${menuPos().y}px` }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div class={styles.contextHeader}>Agregar en este tiempo</div>
+              <button
+                type="button"
+                role="menuitem"
+                class={styles.contextItem}
+                onClick={() => {
+                  closeContextMenu();
+                  props.onAddTextAtPlayhead();
+                }}
+              >
+                <span class={styles.contextItemLeft}>
+                  <TextIcon size={14} />
+                  <span>Agregar texto</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                class={styles.contextItem}
+                aria-expanded={contextSubmenu() === 'image' ? 'true' : 'false'}
+                onClick={() =>
+                  setContextSubmenu((cur) => (cur === 'image' ? null : 'image'))
+                }
+              >
+                <span class={styles.contextItemLeft}>
+                  <ImageIcon size={14} />
+                  <span>Agregar imagen</span>
+                </span>
+                <span class={styles.contextHint}>{imageAssets().length > 0 ? `${imageAssets().length}` : 'Subir'}</span>
+              </button>
+              <Show when={contextSubmenu() === 'image'}>
+                <div class={styles.contextAssetList}>
+                  <For each={imageAssets()}>
+                    {(asset) => (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class={styles.contextAssetBtn}
+                        onClick={() => {
+                          closeContextMenu();
+                          props.onAddImageOverlayAsset(asset.id);
+                        }}
+                      >
+                        <span class={styles.contextAssetName}>{asset.name}</span>
+                        <span class={styles.contextHint}>+</span>
+                      </button>
+                    )}
+                  </For>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={styles.contextAssetBtn}
+                    onClick={() => {
+                      closeContextMenu();
+                      props.onRequestUpload('image/*', 'overlay-image');
+                    }}
+                  >
+                    <span class={styles.contextItemLeft}>
+                      <UploadIcon size={12} />
+                      <span>Subir imagen…</span>
+                    </span>
+                  </button>
+                </div>
+              </Show>
+
+              <button
+                type="button"
+                role="menuitem"
+                class={styles.contextItem}
+                aria-expanded={contextSubmenu() === 'audio' ? 'true' : 'false'}
+                onClick={() =>
+                  setContextSubmenu((cur) => (cur === 'audio' ? null : 'audio'))
+                }
+              >
+                <span class={styles.contextItemLeft}>
+                  <AudioIcon size={14} />
+                  <span>Agregar música</span>
+                </span>
+                <span class={styles.contextHint}>{audioAssets().length}</span>
+              </button>
+              <Show when={contextSubmenu() === 'audio'}>
+                <div class={styles.contextAssetList}>
+                  <For each={audioAssets()}>
+                    {(asset) => (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class={styles.contextAssetBtn}
+                        onClick={() => {
+                          closeContextMenu();
+                          props.onAddAudioAsset(asset.id);
+                        }}
+                      >
+                        <span class={styles.contextAssetName}>{asset.name}</span>
+                        <span class={styles.contextHint}>{formatTimecode(asset.duration)}</span>
+                      </button>
+                    )}
+                  </For>
+                  <div class={styles.contextDivider} />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={styles.contextAssetBtn}
+                    onClick={() => {
+                      closeContextMenu();
+                      props.onRequestUpload('audio/*', 'media');
+                    }}
+                  >
+                    <span class={styles.contextItemLeft}>
+                      <UploadIcon size={12} />
+                      <span>Subir audio…</span>
+                    </span>
+                  </button>
+                </div>
+              </Show>
+            </div>
+          )}
+        </Show>
+
+        <Show when={isFullscreen() && props.toastMsg}>
+          {(msg) => (
+            <div class={styles.fsToast} role="status" aria-live="polite">
+              {msg()}
+            </div>
+          )}
+        </Show>
       </div>
 
       <div class={styles.transportWrap}>

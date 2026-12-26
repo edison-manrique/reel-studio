@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import {
   formatTimecode,
   getAudioClipDuration,
@@ -91,30 +91,43 @@ export function Timeline(props: TimelineProps) {
     Math.max(44, packedImages().laneCount * IMG_ROW_H + 8)
   );
 
+  onSettled(() => {
+    return () => {
+      dragCleanup?.();
+    };
+  });
+
   const startDrag = (
     e: PointerEvent,
-    onMove: (deltaPx: number, totalDeltaPx: number) => void,
+    onMove: (deltaPx: number, totalDeltaPx: number, clientX: number) => void,
     onEnd?: () => void
   ) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     if (dragCleanup) dragCleanup();
     const startX = e.clientX;
     let lastX = startX;
     const handleMove = (ev: PointerEvent) => {
+      if (ev.buttons === 0) {
+        handleUp();
+        return;
+      }
       const dx = ev.clientX - lastX;
       lastX = ev.clientX;
-      if (dx !== 0) onMove(dx, ev.clientX - startX);
+      if (dx !== 0) onMove(dx, ev.clientX - startX, ev.clientX);
     };
     const handleUp = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
       dragCleanup = null;
       onEnd?.();
     };
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     dragCleanup = handleUp;
   };
 
@@ -127,16 +140,9 @@ export function Timeline(props: TimelineProps) {
 
   const handleRulerPointerDown = (e: PointerEvent) => {
     scrubFromClientX(e.clientX);
-    startDrag(e, () => {
-      // Updated via pointermove below
+    startDrag(e, (_dx, _totalDx, clientX) => {
+      scrubFromClientX(clientX);
     });
-    const move = (ev: PointerEvent) => scrubFromClientX(ev.clientX);
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
   };
 
   return (

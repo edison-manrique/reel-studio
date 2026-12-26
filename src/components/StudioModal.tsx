@@ -9,6 +9,7 @@ import {
 } from '../mods/modal-controller.ts';
 import {
   clamp,
+  clampVideoTrimRange,
   formatTimecode,
   getAudioClipDuration,
   getVideoClipDuration,
@@ -46,6 +47,7 @@ export interface StudioModalProps {
   mediaMap: Map<string, MediaRuntimeEntry>;
   customFonts: GoogleFontEntry[];
   duration: number;
+  playhead?: number;
   isFullscreen: boolean;
   onUpdateVideoClip: (id: string, patch: Partial<VideoClip>, recordHistory?: boolean) => void;
   onUpdateVideoColor: (id: string, patch: Partial<ColorGrade>) => void;
@@ -64,6 +66,7 @@ export interface StudioModalProps {
   onDeleteImage: (id: string) => void;
   onCreateProject: (options: NewProjectOptions) => void;
   onFontLoaded: () => void;
+  onCommitHistory?: () => void;
   onClose: () => void;
 }
 
@@ -96,6 +99,7 @@ export function StudioModal(props: StudioModalProps) {
   const isWide = createMemo(
     () => props.modal.kind === 'export' || props.modal.kind === 'new-project'
   );
+  const isExportLocked = createMemo(() => props.modal.kind === 'export' && exportBusy());
   const allFonts = createMemo(() => mergeFontCatalogs(props.customFonts));
   const maxTimeline = createMemo(() => Math.max(10, Math.ceil(props.duration + 10)));
 
@@ -124,6 +128,15 @@ export function StudioModal(props: StudioModalProps) {
     const v = currentVideo();
     if (!v) return -1;
     return props.project.videoClips.findIndex((c) => c.id === v.id);
+  });
+
+  const canSplitCurrentVideo = createMemo(() => {
+    const v = currentVideo();
+    if (!v || props.modal.kind !== 'video') return false;
+    const t = props.playhead ?? 0;
+    const dur = getVideoClipDuration(v);
+    const local = t - v.start;
+    return local >= MIN_CLIP_DURATION && local <= dur - MIN_CLIP_DURATION;
   });
 
   const currentAudio = createMemo(() => {
@@ -157,8 +170,9 @@ export function StudioModal(props: StudioModalProps) {
     };
     const onKey = (e: KeyboardEvent) => {
       if (props.modal.kind === 'none') return;
-      if (e.key === 'Escape' && !exportBusy()) {
+      if (e.key === 'Escape' && !isExportLocked()) {
         e.stopPropagation();
+        dragCleanup?.();
         props.onClose();
       }
     };
@@ -171,7 +185,14 @@ export function StudioModal(props: StudioModalProps) {
     };
   });
 
+  const safeClose = () => {
+    if (isExportLocked()) return;
+    dragCleanup?.();
+    props.onClose();
+  };
+
   const handleHeaderPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button')) return;
     e.preventDefault();
@@ -185,6 +206,10 @@ export function StudioModal(props: StudioModalProps) {
     setDragging(true);
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.buttons === 0) {
+        onUp();
+        return;
+      }
       const next = clampModalPosition(
         {
           x: origin.x + (ev.clientX - startX),
@@ -201,6 +226,8 @@ export function StudioModal(props: StudioModalProps) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
+      document.removeEventListener('fullscreenchange', onUp);
       dragCleanup = null;
       setDragging(false);
     };
@@ -208,6 +235,8 @@ export function StudioModal(props: StudioModalProps) {
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
+    window.addEventListener('blur', onUp);
+    document.addEventListener('fullscreenchange', onUp);
     dragCleanup = onUp;
   };
 
@@ -239,9 +268,7 @@ export function StudioModal(props: StudioModalProps) {
           <div
             class={styles.backdrop}
             aria-hidden="true"
-            onClick={() => {
-              if (!exportBusy()) props.onClose();
-            }}
+            onClick={() => safeClose()}
           />
         </Show>
 
@@ -266,8 +293,14 @@ export function StudioModal(props: StudioModalProps) {
           data-testid="studio-modal"
           data-modal-kind={props.modal.kind}
           onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => {
+            if ((e.target as HTMLElement | null)?.tagName === 'INPUT') {
+              props.onCommitHistory?.();
+            }
+          }}
           onDblClick={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
         >
           <div
             class={styles.header}
@@ -288,8 +321,9 @@ export function StudioModal(props: StudioModalProps) {
               type="button"
               class={styles.closeBtn}
               aria-label="Cerrar modal"
-              disabled={exportBusy()}
-              onClick={() => props.onClose()}
+              disabled={isExportLocked()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => safeClose()}
             >
               <CloseIcon size={15} />
             </button>
@@ -998,6 +1032,92 @@ export function StudioModal(props: StudioModalProps) {
                           <span>Der.</span>
                           <ChevronRightIcon size={12} />
                         </button>
+                      </div>
+                      <Show when={!canSplitCurrentVideo() && props.playhead !== undefined}>
+                        <p class={styles.emptyHint}>
+                          Coloca el cabezal dentro de este clip para dividirlo en dos.
+                        </p>
+                      </Show>
+
+                      <div class={styles.section}>
+                        <div class={styles.sectionHead}>
+                          <span class={styles.sectionTitle}>Recorte</span>
+                          <button
+                            type="button"
+                            class={styles.textBtn}
+                            onClick={() =>
+                              props.onUpdateVideoClip(
+                                clip().id,
+                                { trimStart: 0, trimEnd: clip().sourceDuration },
+                                true
+                              )
+                            }
+                          >
+                            Restablecer
+                          </button>
+                        </div>
+                        <div class={styles.gridTwo}>
+                          <label class={styles.field}>
+                            <div class={styles.fieldHead}>
+                              <span class={styles.label}>Desde</span>
+                              <span class={styles.val}>{clip().trimStart.toFixed(1)}s</span>
+                            </div>
+                            <input
+                              type="range"
+                              aria-label="Recortar inicio del clip"
+                              min="0"
+                              max={Math.max(
+                                0,
+                                clip().trimEnd - MIN_CLIP_DURATION * (clip().speed || 1)
+                              )}
+                              step="0.1"
+                              value={clip().trimStart}
+                              onInput={(e) => {
+                                const c = clip();
+                                const next = clampVideoTrimRange(
+                                  'start',
+                                  Number(e.currentTarget.value),
+                                  c.trimStart,
+                                  c.trimEnd,
+                                  c.sourceDuration,
+                                  c.speed
+                                );
+                                props.onUpdateVideoClip(c.id, next, false);
+                              }}
+                              onChange={() => props.onCommitHistory?.()}
+                            />
+                          </label>
+                          <label class={styles.field}>
+                            <div class={styles.fieldHead}>
+                              <span class={styles.label}>Hasta</span>
+                              <span class={styles.val}>{clip().trimEnd.toFixed(1)}s</span>
+                            </div>
+                            <input
+                              type="range"
+                              aria-label="Recortar final del clip"
+                              min={Math.min(
+                                clip().sourceDuration,
+                                clip().trimStart + MIN_CLIP_DURATION * (clip().speed || 1)
+                              )}
+                              max={Math.max(MIN_CLIP_DURATION, clip().sourceDuration)}
+                              step="0.1"
+                              value={clip().trimEnd}
+                              onInput={(e) => {
+                                const c = clip();
+                                const next = clampVideoTrimRange(
+                                  'end',
+                                  Number(e.currentTarget.value),
+                                  c.trimStart,
+                                  c.trimEnd,
+                                  c.sourceDuration,
+                                  c.speed
+                                );
+                                props.onUpdateVideoClip(c.id, next, false);
+                              }}
+                              onChange={() => props.onCommitHistory?.()}
+                            />
+                          </label>
+                        </div>
                       </div>
 
                       <div class={styles.section}>
